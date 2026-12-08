@@ -1,0 +1,14 @@
+{
+  "engine": "sdxl",
+  "checkpoint": "waiIllustriousSDXL_v170.safetensors",
+  "prompt": "1girl, adult woman, solo, long dark blue hair, blue eyes, black and white urban jacket, standing on a quiet Tokyo street at dusk, gentle breeze, looking at viewer, expressive natural face, detailed eyes, clean lineart, detailed cel shading, cinematic composition, beautiful lighting, coherent hands, masterpiece, best quality, amazing quality",
+  "negative_prompt": "worst quality, low quality, lowres, bad anatomy, bad hands, extra fingers, missing fingers, fused fingers, malformed limbs, deformed face, text, watermark, signature, logo, censored",
+  "width": 1024,
+  "height": 1024,
+  "steps": 20,
+  "seed": 20260924,
+  "cfg": 6,
+  "sampler": "euler_ancestral",
+  "scheduler": "normal",
+  "filename_prefix": "wai17-anime-girl"
+}

@@ -1,0 +1,50 @@
+# Roadmap / release gates
+
+Goal: create beautiful high-resolution character illustrations with the fastest practical native Apple Silicon workflow. Keep the character central. Optimize quality-preserving latency first, then memory; test approximations separately. Do not trade away the ability to control image composition and details. No MLX dependency in native inference.
+
+## Performance priorities
+
+- Repeat matched MLX benchmarks at 1024×1536 and 1280×1792 (three or more alternating runs; median and range).
+- Improve U-Net FFN and attention throughput using shape-specific GEMM, data reuse and GPU profiling.
+- Improve weight prefetch, persistent sessions and GPU command submission while preserving exact output.
+- Reduce high-resolution VAE memory traffic and pipeline startup latency.
+- Evaluate adaptive computation and mixed precision against multi-image quality checks; keep unmodified WAI v17 as the baseline.
+
+## Unmodified MLX baseline
+
+2026-12-08, M1 Max 32 GiB, WAI v17 original weights, 1024×1536, Euler leading, 10 steps, CFG 6, seed 607312. MLX 0.32.2 / mlx-diffuser `a26b42aee4e31999dbb4429226b66d896d49e1d8` clean checkout. The stock `StableDiffusionXLPipeline.from_diffusers` and `__call__` are used without monkey-patches, quantization, DeepCache, tiling, custom cache limit or model-release controls. Only input configuration is set. Convert the LDM checkpoint to the expected component format (renaming, reshape, QKV split and projection transpose, no weight-value change) before timing; SDXL config revision `462165984030d82259a11f4367a4eed129e94a7b`. Extract the upstream Euler schedule and deterministic noise separately for the Rust input; do not modify MLX inference. Same model, prompt, dimensions, timesteps, sigmas and CFG; numerical policies and output pixels differ.
+
+| Metric | Rust / Metal | MLX stock |
+|---|---:|---:|
+| End-to-end | 32.851 s | 49.717 s |
+| Process peak footprint (macOS time -l) | 3803370968 B | 25617307600 B |
+| Peak RSS | 431308800 B | 6927843328 B |
+| Metal allocated / MLX active peak (different APIs) | 3745185792 B | 28470950663 B |
+
+Both include checkpoint loading and output PNG. MLX load 1.709 s, generation 47.796 s, save 0.207 s. Rust diffusion 29.925 s, VAE 2.046 s. Single run per engine; RGB MAE 14.686/255 is an output difference, not an art quality score. Repeat alternating runs at higher resolution before generalizing the result.
+
+## Artistic control
+
+| Work | Status / experiment |
+|---|---|
+| Masked crop refinement / latent reuse | Implemented; test more poses, hands, eyes and clothing, preserve pixels outside mask. |
+| LoRA support | Offline U-Net merge implemented; expand CLIP, multi-adapter and supported formats; runtime fusion/cache where worthwhile. |
+| Weighted prompts and spatial conditions | Add explicit region and step controls; assess character identity, instruction following and spill outside region. |
+| ControlNet / IP-Adapter | Independently implement residual and image-attention conditioning for matching SDXL weights; pose, depth, line art, identity. |
+| High-resolution finishing | Preview, selective refinement, high-res pass; compare against native full-size baseline, protect eyes/hair/line art. |
+| VFX | Separate Metal compositing for bloom, rim lights, emissive particles, depth-aware haze and lens effects; keep character silhouette and face readable, compare actual illustrations. |
+| Model weakness evaluation | Diverse adult character scenes: hands interacting with objects, foreshortening, overlapping subjects, complex clothing, precise lighting, text. Distinguish observed failure from hypotheses. |
+| External workflow | Stable CLI recipes first; simple local GUI only after underlying controls and metrics are reliable. |
+
+## Benchmark method
+
+For each candidate record exact checkpoint hash, adapter hash/strength, seed and initial noise, sampler/sigmas/CFG, resolution, CLI options, software/hardware version, cold vs warm run, total and stage latency, sampled Metal allocation, RSS and lifetime footprint. Record MLX active allocator peaks separately. Compare bit-identical PNG/latent for equivalent optimizations; for approximations also review anatomy, eyes, composition, line art, lighting and prompt adherence across diverse scenes. PSNR is a regression metric, not an art quality score. Do not compare different step counts as a kernel speedup. Keep failures visible. Use hardware counters to distinguish bandwidth, compute saturation and dispatch stalls.
+
+References:
+- [MLX source, pinned revision](https://github.com/ml-explore/mlx/tree/1f8e74e3f12f31365464a6867c6579f0e9b29d85): Metal device.cpp/eval.cpp (operation/byte limits, hazard tracking), matmul.cpp (shape-dependent tiles), io/load.cpp (parallel reads). Reference only, no MLX runtime linking.
+- [MLX unified memory](https://ml-explore.github.io/mlx/build/html/usage/unified_memory.html).
+- [Apple GPU workload analysis](https://developer.apple.com/documentation/xcode/analyzing-your-metal-workload) and [hardware counters](https://developer.apple.com/documentation/xcode/analyzing-apple-gpu-performance-using-counter-statistics).
+
+## Development
+
+One Cargo package, one executable, shared inference and diagnostics. Test with `cargo test --locked`; build with `cargo build --release --locked`. Current tested hardware: M1 Max. Next: public benchmark harness, more high-resolution model-quality checks, and wider Apple GPU coverage.

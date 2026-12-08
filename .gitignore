@@ -1,0 +1,25 @@
+models/
+references/
+.venv/
+__pycache__/
+*.safetensors
+*.part
+.DS_Store
+
+*.log
+**/pid
+
+/target/
+
+/output/
+/assets/clip-tokenizer/*.json
+/assets/clip-tokenizer/merges.txt
+
+# Private reference implementations and experimental datasets.
+/research/
+/results/
+/engine.py
+/reference_mlx.py
+/bench_mlx_external.py
+/models.lock.json
+/assets/clip-tokenizer/
