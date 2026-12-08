@@ -59,6 +59,12 @@ target/release/illustrious-metal render \
 
 Edit the prompt in `profile.json`. The CLI saves the image to `output/portrait.png`, alongside latent data and timing metrics.
 
+### Prompt emphasis
+
+Use explicit `(phrase:1.3)` weights in positive and negative prompts, through either the CLI or Rust library. A weight of 1 keeps the original conditioning; 0 moves the specified token rows to the empty-text conditioning; values above 1 amplify their difference from empty text. The method follows [ComfyUI's empty-context interpolation](https://github.com/Comfy-Org/ComfyUI/blob/master/comfy/sd1_clip.py), with both SDXL CLIP streams combined per token. Pooled CLIP-G conditioning remains unweighted. Nested explicit weights multiply; finite weights and products must be within 0–10.
+
+Bare parentheses are literal, so `watercolor (medium)` and artist aliases are not interpreted as implicit emphasis. Escape parentheses or colons with a backslash if needed. This is explicit emphasis, not a complete WebUI/ComfyUI prompt grammar (no implicit bracket weighting, prompt schedules or textual inversion). Standard 75-token chunks and a 600-token limit apply after parsing; both CFG branches are padded to the same chunk count. Weighting does not guarantee adherence to a phrase or exact artist style. The optional real-checkpoint regression check is `python3 scripts/check-prompt-weights.py models/wai-v17.safetensors`; it verifies both CLIP streams, unit weights, unchanged pooled output, and positive/negative interpolation.
+
 ### Batch generation
 
 A batch shares a checkpoint and GPU pipelines, while each image has its own profile, resolution, output prefix and optional seed. Example `jobs.json`:

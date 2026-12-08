@@ -29,7 +29,7 @@ Both include checkpoint loading and output PNG. MLX load 1.709 s, generation 47.
 |---|---|
 | Masked crop refinement / latent reuse | Implemented; test more poses, hands, eyes and clothing, preserve pixels outside mask. |
 | LoRA support | Offline U-Net merge implemented; expand CLIP, multi-adapter and supported formats; runtime fusion/cache where worthwhile. |
-| Weighted prompts and spatial conditions | Add explicit region and step controls; assess character identity, instruction following and spill outside region. |
+| Weighted prompts and spatial conditions | Explicit numeric token weights implemented (empty-context interpolation, dual CLIP, unweighted pooled output); unit-weight identity and positive/negative interpolation verified on real WAI v17; image effects are not monotonic and require visual checks. Region and step controls remain future work. |
 | ControlNet / IP-Adapter | Independently implement residual and image-attention conditioning for matching SDXL weights; pose, depth, line art, identity. |
 | High-resolution finishing | Preview, selective refinement, high-res pass; compare against native full-size baseline, protect eyes/hair/line art. |
 | VFX | Separate Metal compositing for bloom, rim lights, emissive particles, depth-aware haze and lens effects; keep character silhouette and face readable, compare actual illustrations. |

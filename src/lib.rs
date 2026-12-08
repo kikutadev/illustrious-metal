@@ -17,6 +17,7 @@ mod model;
 mod normalization;
 mod output;
 mod projection;
+mod prompt;
 mod render;
 mod request;
 mod sampling;

@@ -1,6 +1,7 @@
 // Plain-text CLIP byte BPE and dual encoders; no Python/ML runtime.
 use crate::gpu::{Precision, Tensor};
 use crate::model::Model;
+use crate::prompt;
 use crate::util::size;
 use anyhow::{bail, ensure, Context, Result};
 use half::f16;
@@ -99,10 +100,17 @@ impl Tokenizer {
         }
         Ok(ids)
     }
-    pub fn chunks(&self, text: &str) -> Result<usize> {
-        let n = self.tokens(text)?.len().div_ceil(75).max(1);
-        ensure!(n <= 8, "prompt exceeds 600 CLIP tokens");
-        Ok(n)
+    fn weighted_tokens(&self, text: &str) -> Result<Vec<(u32, f32)>> {
+        let mut out = Vec::new();
+        for segment in prompt::segments(text)? {
+            out.extend(
+                self.tokens(&segment.text)?
+                    .into_iter()
+                    .map(|id| (id, segment.weight)),
+            );
+        }
+        ensure!(out.len() <= 600, "prompt exceeds 600 CLIP tokens");
+        Ok(out)
     }
     fn frame(tokens: &[u32], pad: u32) -> Vec<u32> {
         assert!(tokens.len() <= 75);
@@ -113,6 +121,9 @@ impl Tokenizer {
         ids.resize(77, pad);
         ids
     }
+}
+fn chunk_count(tokens: usize) -> usize {
+    tokens.div_ceil(75).max(1)
 }
 pub struct Conditions {
     pub context: Vec<f32>,
@@ -165,14 +176,14 @@ impl EncodedConditions {
         prompt: &str,
         negative: Option<&str>,
     ) -> Result<Self> {
-        let chunks = if let Some(n) = negative {
-            tok.chunks(prompt)?.max(tok.chunks(n)?)
-        } else {
-            tok.chunks(prompt)?
-        };
-        let pos = Rc::new(model.text_padded(tok, prompt, chunks)?);
+        let positive = tok.weighted_tokens(prompt)?;
+        let negative = negative.map(|n| tok.weighted_tokens(n)).transpose()?;
+        let chunks =
+            chunk_count(positive.len()).max(negative.as_ref().map_or(1, |n| chunk_count(n.len())));
+        let pos = Rc::new(model.text_padded(&positive, chunks)?);
         let neg = negative
-            .map(|n| model.text_padded(tok, n, chunks).map(Rc::new))
+            .as_ref()
+            .map(|n| model.text_padded(n, chunks).map(Rc::new))
             .transpose()?;
         Ok(Self { pos, neg, chunks })
     }
@@ -211,12 +222,12 @@ impl Model<'_> {
     }
 
     pub fn text(&self, tok: &Tokenizer, prompt: &str) -> Result<Conditions> {
-        self.text_padded(tok, prompt, tok.chunks(prompt)?)
+        let tokens = tok.weighted_tokens(prompt)?;
+        self.text_padded(&tokens, chunk_count(tokens.len()))
     }
     // Each 75-token segment gets its own BOS/EOS and positional embeddings.
     // Cross-attention receives all segments; SDXL pooled conditioning uses the first.
-    pub fn text_padded(&self, tok: &Tokenizer, prompt: &str, chunks: usize) -> Result<Conditions> {
-        let tokens = tok.tokens(prompt)?;
+    fn text_padded(&self, tokens: &[(u32, f32)], chunks: usize) -> Result<Conditions> {
         ensure!(
             (1..=8).contains(&chunks) && tokens.len() <= chunks * 75,
             "CLIP chunk count"
@@ -227,12 +238,28 @@ impl Model<'_> {
             ids_l: Vec::new(),
             ids_g: Vec::new(),
         };
+        let empty = if tokens.iter().any(|&(_, w)| w != 1.0) {
+            Some(
+                self.text_chunk(Tokenizer::frame(&[], 49407), Tokenizer::frame(&[], 0))?
+                    .context,
+            )
+        } else {
+            None
+        };
         for i in 0..chunks {
             let start = (i * 75).min(tokens.len());
             let end = (start + 75).min(tokens.len());
-            let l = Tokenizer::frame(&tokens[start..end], 49407);
-            let g = Tokenizer::frame(&tokens[start..end], 0);
-            let c = self.text_chunk(l, g)?;
+            let ids: Vec<_> = tokens[start..end].iter().map(|&(id, _)| id).collect();
+            let l = Tokenizer::frame(&ids, 49407);
+            let g = Tokenizer::frame(&ids, 0);
+            let mut c = self.text_chunk(l, g)?;
+            if let Some(empty) = &empty {
+                let mut weights = [1.0; 77];
+                for (i, &(_, w)) in tokens[start..end].iter().enumerate() {
+                    weights[i + 1] = w;
+                }
+                prompt::weight_context(&mut c.context, empty, &weights, 2048)?;
+            }
             result.context.extend(c.context);
             result.ids_l.extend(c.ids_l);
             result.ids_g.extend(c.ids_g);
