@@ -12,20 +12,52 @@ High-resolution character illustration, batch generation and masked refinement f
 
 ## Build and generate
 
-Tested on M1 Max. Requires macOS on Apple Silicon, Rust/Cargo, and a local compatible FP16 SDXL checkpoint. Other hardware and checkpoint families have not been validated. Xcode Command Line Tools may be needed for Rust linking.
+Requires macOS on Apple Silicon, Rust/Cargo and the macOS command-line developer tools. Tested on M1 Max.
+
+### 1. Build
 
 ```sh
+git clone https://github.com/kikutadev/illustrious-metal.git
+cd illustrious-metal
 cargo build --release --locked
 bash scripts/fetch-tokenizer.sh
+```
+
+### 2. Get a checkpoint
+
+The benchmark uses the original FP16 **WAI-illustrious-SDXL v17** (6.46 GiB).
+The engine reads its existing safetensors file directly; no model conversion is required.
+
+[WAI v17 on Hugging Face (third-party mirror)](https://huggingface.co/frankjoshua/waiIllustriousSDXL_v170/tree/9303ce49345822823717889e3677b6ffd43fc6a9).
+Review the model author's terms before downloading or using the checkpoint; the engine's MIT license does not cover model weights.
+
+If you do not already have the checkpoint, download the exact revision used in the benchmark:
+
+```sh
+mkdir -p models
+curl --fail --location --retry 2 \
+  'https://huggingface.co/frankjoshua/waiIllustriousSDXL_v170/resolve/9303ce49345822823717889e3677b6ffd43fc6a9/waiIllustriousSDXL_v170.safetensors' \
+  -o models/wai-v17.safetensors.part
+printf '%s  %s\n' \
+  f116b0c78ff441467b0cdc8f1936e1ed18ea31e9997c7b132b1b8db533f0bd04 \
+  models/wai-v17.safetensors.part | shasum -a 256 -c - &&
+mv models/wai-v17.safetensors.part models/wai-v17.safetensors
+```
+
+If you already have a compatible FP16 SDXL checkpoint, use its path instead.
+
+### 3. Generate
+
+```sh
 mkdir -p output
 target/release/illustrious-metal render \
-  /path/to/model.safetensors profile.json 1024 1536 output/portrait \
+  models/wai-v17.safetensors profile.json 1024 1536 output/portrait \
   --tokenizer assets/clip-tokenizer --preset stream --direct-weight-read \
   --steps 10 --sampler dpmpp_2m --scheduler karras --cfg 6 --seed 607312 \
   --vae-norm-fused --vae-residual-fused --vae-wg-up --vae-wg4 --wg-aligned
 ```
 
-The tokenizer script downloads two pinned CLIP tokenizer files, verifies SHA-256 and does not install Python. Obtain checkpoint files separately under their own terms. The CLI writes PNG, float32 latent, initial noise and JSON measurements.
+Edit the prompt in `profile.json`. The CLI saves the image to `output/portrait.png`, alongside latent data and timing metrics.
 
 ### Batch generation
 
