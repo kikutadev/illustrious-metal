@@ -52,8 +52,8 @@ impl Tokenizer {
             )?,
         })
     }
-    fn tokens(&self, text: &str) -> Result<Vec<u32>> {
-        let mut ids = Vec::new();
+    fn token_groups(&self, text: &str) -> Result<Vec<Vec<u32>>> {
+        let mut groups = Vec::new();
         let text = text.to_lowercase();
         for m in self.pattern.find_iter(&text) {
             let s = m.as_str();
@@ -89,6 +89,7 @@ impl Tokenizer {
                 }
                 w = merged;
             }
+            let mut ids = Vec::with_capacity(w.len());
             for token in w {
                 ids.push(
                     *self
@@ -97,20 +98,31 @@ impl Tokenizer {
                         .with_context(|| format!("unknown BPE token {token}"))?,
                 );
             }
+            groups.push(ids);
         }
-        Ok(ids)
+        Ok(groups)
     }
-    fn weighted_tokens(&self, text: &str) -> Result<Vec<(u32, f32)>> {
-        let mut out = Vec::new();
-        for segment in prompt::segments(text)? {
-            out.extend(
-                self.tokens(&segment.text)?
-                    .into_iter()
-                    .map(|id| (id, segment.weight)),
-            );
+    fn weighted_chunks(&self, text: &str) -> Result<Vec<Vec<(u32, f32)>>> {
+        let mut chunks = PromptChunks::default();
+        // A line containing only BREAK starts a fresh CLIP frame. Do not
+        // confuse an ordinary word or a literal artist alias with syntax.
+        for section in split_prompt_sections(text) {
+            let mut any = false;
+            for segment in prompt::segments(&section)? {
+                for group in self.token_groups(&segment.text)? {
+                    any = true;
+                    chunks.push_group(&group, segment.weight)?;
+                }
+            }
+            if !any && !section.trim().is_empty() {
+                bail!("empty prompt section");
+            }
+            chunks.finish_section()?;
         }
-        ensure!(out.len() <= 600, "prompt exceeds 600 CLIP tokens");
-        Ok(out)
+        if chunks.frames.is_empty() {
+            chunks.frames.push(Vec::new());
+        }
+        Ok(chunks.frames)
     }
     fn frame(tokens: &[u32], pad: u32) -> Vec<u32> {
         assert!(tokens.len() <= 75);
@@ -122,8 +134,55 @@ impl Tokenizer {
         ids
     }
 }
-fn chunk_count(tokens: usize) -> usize {
-    tokens.div_ceil(75).max(1)
+// Keep lexical BPE groups together at a frame boundary where possible.
+const FRAME_TOKENS: usize = 75;
+const MAX_FRAMES: usize = 8;
+type WeightedToken = (u32, f32);
+
+fn split_prompt_sections(text: &str) -> Vec<String> {
+    let mut sections = vec![String::new()];
+    for line in text.lines() {
+        if line.trim() == "BREAK" {
+            sections.push(String::new());
+        } else {
+            let last = sections.last_mut().unwrap();
+            if !last.is_empty() {
+                last.push(' ');
+            }
+            last.push_str(line);
+        }
+    }
+    sections
+}
+
+#[derive(Default)]
+struct PromptChunks {
+    frames: Vec<Vec<WeightedToken>>,
+    current: Vec<WeightedToken>,
+}
+impl PromptChunks {
+    fn finish_section(&mut self) -> Result<()> {
+        if !self.current.is_empty() {
+            ensure!(
+                self.frames.len() < MAX_FRAMES,
+                "prompt exceeds 8 CLIP frames"
+            );
+            self.frames.push(std::mem::take(&mut self.current));
+        }
+        Ok(())
+    }
+    fn push_group(&mut self, group: &[u32], weight: f32) -> Result<()> {
+        if group.len() <= FRAME_TOKENS && self.current.len() + group.len() > FRAME_TOKENS {
+            self.finish_section()?;
+        }
+        for &id in group {
+            if self.current.len() == FRAME_TOKENS {
+                self.finish_section()?;
+            }
+            self.current.push((id, weight));
+        }
+        Ok(())
+    }
 }
 pub struct Conditions {
     pub context: Vec<f32>,
@@ -176,10 +235,9 @@ impl EncodedConditions {
         prompt: &str,
         negative: Option<&str>,
     ) -> Result<Self> {
-        let positive = tok.weighted_tokens(prompt)?;
-        let negative = negative.map(|n| tok.weighted_tokens(n)).transpose()?;
-        let chunks =
-            chunk_count(positive.len()).max(negative.as_ref().map_or(1, |n| chunk_count(n.len())));
+        let positive = tok.weighted_chunks(prompt)?;
+        let negative = negative.map(|n| tok.weighted_chunks(n)).transpose()?;
+        let chunks = positive.len().max(negative.as_ref().map_or(1, |n| n.len()));
         let pos = Rc::new(model.text_padded(&positive, chunks)?);
         let neg = negative
             .as_ref()
@@ -222,14 +280,16 @@ impl Model<'_> {
     }
 
     pub fn text(&self, tok: &Tokenizer, prompt: &str) -> Result<Conditions> {
-        let tokens = tok.weighted_tokens(prompt)?;
-        self.text_padded(&tokens, chunk_count(tokens.len()))
+        let tokens = tok.weighted_chunks(prompt)?;
+        self.text_padded(&tokens, tokens.len())
     }
     // Each 75-token segment gets its own BOS/EOS and positional embeddings.
     // Cross-attention receives all segments; SDXL pooled conditioning uses the first.
-    fn text_padded(&self, tokens: &[(u32, f32)], chunks: usize) -> Result<Conditions> {
+    fn text_padded(&self, tokens: &[Vec<WeightedToken>], chunks: usize) -> Result<Conditions> {
         ensure!(
-            (1..=8).contains(&chunks) && tokens.len() <= chunks * 75,
+            (1..=MAX_FRAMES).contains(&chunks)
+                && tokens.len() <= chunks
+                && tokens.iter().all(|t| t.len() <= FRAME_TOKENS),
             "CLIP chunk count"
         );
         let mut result = Conditions {
@@ -238,7 +298,7 @@ impl Model<'_> {
             ids_l: Vec::new(),
             ids_g: Vec::new(),
         };
-        let empty = if tokens.iter().any(|&(_, w)| w != 1.0) {
+        let empty = if tokens.iter().flatten().any(|&(_, w)| w != 1.0) {
             Some(
                 self.text_chunk(Tokenizer::frame(&[], 49407), Tokenizer::frame(&[], 0))?
                     .context,
@@ -247,15 +307,14 @@ impl Model<'_> {
             None
         };
         for i in 0..chunks {
-            let start = (i * 75).min(tokens.len());
-            let end = (start + 75).min(tokens.len());
-            let ids: Vec<_> = tokens[start..end].iter().map(|&(id, _)| id).collect();
+            let frame = tokens.get(i).map(Vec::as_slice).unwrap_or(&[]);
+            let ids: Vec<_> = frame.iter().map(|&(id, _)| id).collect();
             let l = Tokenizer::frame(&ids, 49407);
             let g = Tokenizer::frame(&ids, 0);
             let mut c = self.text_chunk(l, g)?;
             if let Some(empty) = &empty {
                 let mut weights = [1.0; 77];
-                for (i, &(_, w)) in tokens[start..end].iter().enumerate() {
+                for (i, &(_, w)) in frame.iter().enumerate() {
                     weights[i + 1] = w;
                 }
                 prompt::weight_context(&mut c.context, empty, &weights, 2048)?;
@@ -402,6 +461,44 @@ mod chunk_tests {
         cache.put("tok", "two", Some("negative"), encoded);
         assert!(cache.get("tok", "one", None).is_none());
         assert!(cache.get("tok", "two", Some("negative")).is_some());
+    }
+    #[test]
+    fn frame_preserves_lexical_groups() -> Result<()> {
+        let mut p = PromptChunks::default();
+        p.push_group(&[1; 74], 1.)?;
+        p.push_group(&[2, 3], 1.5)?;
+        p.finish_section()?;
+        assert_eq!(p.frames[0].len(), 74);
+        assert_eq!(p.frames[1], vec![(2, 1.5), (3, 1.5)]);
+        Ok(())
+    }
+    #[test]
+    fn frame_long_group_and_limit() -> Result<()> {
+        let mut p = PromptChunks::default();
+        p.push_group(&[1; 76], 1.)?;
+        p.finish_section()?;
+        assert_eq!(
+            p.frames.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![75, 1]
+        );
+        for _ in 2..MAX_FRAMES {
+            p.push_group(&[2], 1.)?;
+            p.finish_section()?;
+        }
+        p.push_group(&[3], 1.)?;
+        assert!(p.finish_section().is_err());
+        Ok(())
+    }
+    #[test]
+    fn explicit_break_line_only() {
+        assert_eq!(
+            split_prompt_sections("silver hair\nBREAK\nink (medium)"),
+            vec!["silver hair", "ink (medium)"]
+        );
+        assert_eq!(
+            split_prompt_sections("break time, BREAK fast"),
+            vec!["break time, BREAK fast"]
+        );
     }
     #[test]
     fn frame_75() {

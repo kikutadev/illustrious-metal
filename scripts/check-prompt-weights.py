@@ -31,6 +31,9 @@ def check():
             "weighted": ("(silver hair:1.5), (dark red coat:0), watercolor (medium)", "(blue coat:0.5), thick outlines"),
             "unit": ("(silver hair:1), dark red coat, watercolor (medium)", "(blue coat:1), thick outlines"),
             "empty": ("", ""),
+            "first": ("silver hair", "blue coat"),
+            "second": ("(fine lineart:1.2)", "(thick outlines:0.8)"),
+            "break": ("silver hair\nBREAK\n(fine lineart:1.2)", "blue coat\nBREAK\n(thick outlines:0.8)"),
         }
         for name, (pos, neg) in cases.items():
             profile = root / (name + "-profile.json")
@@ -66,6 +69,17 @@ def check():
             assert changed == set(rows), (side, changed, rows)
             assert max_error < 1e-4, (side, max_error)
             print(f"{side}: token IDs and pooled unchanged, unit exact, changed rows={sorted(changed)}, max error={max_error:.8g}")
+
+        for side in ("positive", "negative"):
+            def read(case, suffix):
+                return (root / f"{case}-{side}-{suffix}").read_bytes()
+            actual = json.loads(read("break", "ids.json"))
+            for encoder in ("l", "g"):
+                expected = json.loads(read("first", "ids.json"))[encoder] + json.loads(read("second", "ids.json"))[encoder]
+                assert actual[encoder] == expected, (side, encoder, "frame ids")
+            assert read("break", "pooled.f32") == read("first", "pooled.f32")
+            assert read("break", "context.f32") == read("first", "context.f32") + read("second", "context.f32")
+            print(f"{side}: BREAK frames, weighted context and first-frame pooling exact")
 
 
 if __name__ == "__main__":
