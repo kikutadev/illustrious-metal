@@ -23,6 +23,22 @@ Goal: create beautiful high-resolution character illustrations with the fastest 
 
 Both include checkpoint loading and output PNG. MLX load 1.709 s, generation 47.796 s, save 0.207 s. Rust diffusion 29.925 s, VAE 2.046 s. Single run per engine; RGB MAE 14.686/255 is an output difference, not an art quality score. Repeat alternating runs at higher resolution before generalizing the result.
 
+## Illustrious XL v2.0 performance screen
+
+2026-12-09, M1 Max 32 GiB; official v2.0 with numerically identical FP16 VAE conversion, DPM++ 2M Karras, 10 steps, CFG 4.5, seed 931277, single CLIP frame. Identical inputs within each resolution. All candidates matched the baseline PNG and latent byte-for-byte.
+
+| Resolution | Configuration | Total seconds | Sampled Metal peak |
+|---|---|---:|---:|
+| 1024×1536 | Stream | 44.15 | 3.745 GB |
+| 1024×1536 | 8192 MiB resident | 43.59 | 6.871 GB |
+| 1024×1536 | Prefetch 256 MiB + four read threads | 43.40 | 3.745 GB |
+| 1024×1536 | GPU sampler | 43.68 | 3.745 GB |
+| 1024×1536 | Stream repeat | 43.83 | 3.745 GB |
+| 1280×1792 | Stream | 74.42 | 5.430 GB |
+| 1280×1792 | Tuned | 69.30 | 5.430 GB |
+
+The tuned configuration adds `--ffn-tile 3 --ffn-down-tile 5 --attn-jmajor --cross-exact --weight-read-threads 4 --weight-prefetch-mib 256` to the same Stream flags. One matched pair at high resolution showed 6.9% less elapsed time, not yet a statistically established speedup. The 1024×1536 cache/IO/sampler differences are small; retain the Stream default. Do not apply the tuned configuration universally without alternating repetitions and longer/multi-frame prompt checks. Use `scripts/benchmark-metal.py CHECKPOINT PROFILE OUTPUT_JSON --width 1280 --height 1792 --repeats 3` to reproduce the Stream/tuned comparison; it records checkpoint and engine hashes, actual render metrics and exact output comparisons, and removes temporary image/latent artifacts. v2.0 versus stock MLX has not yet been measured.
+
 ## Artistic control
 
 | Work | Status / experiment |
