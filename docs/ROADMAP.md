@@ -2,6 +2,10 @@
 
 Goal: create beautiful high-resolution character illustrations with the fastest practical native Apple Silicon workflow. Keep the character central. Optimize quality-preserving latency first, then memory; test approximations separately. Do not trade away the ability to control image composition and details. No MLX dependency in native inference.
 
+## Native LoRA
+
+Goal: generate with one or more adapters on existing SDXL checkpoints without writing merged checkpoints. Validate every tensor and scale before generation, fold only targeted weights, preserve all packing/cache paths, record adapter settings, and check GPU output against offline merge and zero strength. Unsupported formats must fail explicitly.
+
 ## Performance priorities
 
 - Repeat matched MLX benchmarks at 1024×1536 and 1280×1792 (three or more alternating runs; median and range).
