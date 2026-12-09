@@ -41,6 +41,7 @@ const METAL_SOURCE: &str = concat!(
 
 const KERNEL_NAMES: &[&str] = &[
     "lora_merge",
+    "lora_merge_float",
     "conv_tile",
     "conv_tile64",
     "linear_tile64",

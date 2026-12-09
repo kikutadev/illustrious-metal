@@ -52,3 +52,18 @@ kernel void lora_merge(device const half* x [[buffer(0)]],device const half* w [
         }
     }
 }
+
+kernel void lora_merge_float(device const float* up [[buffer(0)]],device const float* down [[buffer(1)]],device half* w [[buffer(2)]],constant uint* p [[buffer(3)]],uint2 g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    uint row=g.y*16+tid/16,col=g.x*16+tid%16,o=p[0],i=p[1],rank=p[2];
+    threadgroup float a[16][16],b[16][16];
+    float sum=0.f;
+    for(uint t=0;t<rank;t+=16){
+        uint u=t+tid/16,v=t+tid%16;
+        a[tid/16][tid%16]=(u<rank&&col<i)?down[u*i+col]:0.f;
+        b[tid/16][tid%16]=(row<o&&v<rank)?up[row*rank+v]:0.f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint j=0;j<16;j++)sum=fma(b[tid/16][j],a[j][tid%16],sum);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if(row<o&&col<i){uint ix=row*i+col;w[ix]=half(float(w[ix])+as_type<float>(p[3])*sum);}
+}

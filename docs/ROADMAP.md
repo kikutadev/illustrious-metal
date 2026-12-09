@@ -4,7 +4,7 @@ Goal: create beautiful high-resolution character illustrations with the fastest 
 
 ## Native LoRA
 
-Goal: generate with one or more adapters on existing SDXL checkpoints without writing merged checkpoints. Validate every tensor and scale before generation, fold only targeted weights, preserve all packing/cache paths, record adapter settings, and check GPU output against offline merge and zero strength. Unsupported formats must fail explicitly.
+Implemented 2026-12-10: native session overlays with conventional Kohya U-Net and CLIP-L/G adapters, independent scales, FP32 accumulation and FP16 weight storage. No merged checkpoint required. All 43 Rust tests passed including CPU/Metal merge comparisons. Real WAI v17 checkpoint, 256×256/2 steps, synthetic rank-2 adapters targeting U-Net and CLIP: zero-scale latent byte-identical to baseline; single and combined adapters changed latents. Reproduce with scripts/check-lora-render.py. Real style LoRAs and high-resolution art quality still need evaluation; unsupported formats fail explicitly.
 
 ## Performance priorities
 

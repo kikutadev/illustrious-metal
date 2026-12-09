@@ -109,7 +109,7 @@ For repeated prompts, add `--reuse-text` to a batch to retain the last exact CLI
 | `--batch-mib N` | Experimental resource-aware command batching; soft threshold at run boundaries, not a memory cap |
 | `--dependency-barriers` | Experimental whole-buffer hazard tracking; shared encoder only |
 
-Kohya FP16 U-Net LoRA weights can be merged offline using `merge-lora BASE ADAPTER OUTPUT STRENGTH`. The source checkpoint remains unchanged; unsupported tensor formats fail rather than silently disappearing. See `--help-kernels` for experimental kernel controls. Explicit options override preset defaults. Unknown or duplicate options and missing values are rejected; use `--prompt=VALUE` for a value beginning with `--`. All batch requests are validated before checkpoint/GPU setup. Benchmarks and diagnostic commands use the same executable. Operand capture is opt-in through the `ILLUSTRIOUS_*_CAPTURE_DIR` environment variables; normal rendering does not write these dumps.
+Native rendering supports one or more conventional Kohya SDXL LoRAs. Pass `--lora style.safetensors --lora-scale 0.8 --lora detail.safetensors --lora-scale 0.35` to `render` or `render-batch` (scale defaults to 1). U-Net linear and convolution down/up pairs (up kernel 1×1), CLIP-L attention/MLP and CLIP-G attention/MLP, including split Q/K/V, are supported; adapters may be FP16, BF16 or FP32. Each adapter is folded with FP32 accumulation and FP16 rounding in argument order into an in-memory overlay; no merged checkpoint is written, and the original weights remain immutable. Batch jobs share the adapters. The JSON `loras` array records paths, scales and target counts. Unsupported formats such as LoKr and LoHa fail explicitly. `merge-lora BASE ADAPTER OUTPUT STRENGTH` remains available for an explicit offline checkpoint. See `--help-kernels` for experimental kernel controls. Explicit options override preset defaults. Unknown or duplicate options and missing values are rejected; use `--prompt=VALUE` for a value beginning with `--`. All batch requests are validated before checkpoint/GPU setup. Benchmarks and diagnostic commands use the same executable. Operand capture is opt-in through the `ILLUSTRIOUS_*_CAPTURE_DIR` environment variables; normal rendering does not write these dumps.
 
 ## Rust library
 
@@ -141,7 +141,7 @@ fn main() -> anyhow::Result<()> {
 
 The returned image includes RGB8 pixels, scaled FP32 NHWC latent with its own dimensions, initial noise, and metrics. Generation does not create output files; the caller decides how to consume or save the result. Use `generate_with` for progress events and `Edit` for source-image, mask and crop inputs. The library's current typed API exposes the main generation controls, not every experimental CLI switch. A session is single-threaded and must be recreated after an inference error. Checkpoint and tokenizer files must remain unchanged during its use.
 
-A compilable example is available in [examples/generate.rs](examples/generate.rs). The offline adapter merge is also available as `merge_lora`.
+A compilable example is available in [examples/generate.rs](examples/generate.rs). Add adapters with `SessionConfig::with_lora(path, scale)?` before creating a session. The offline adapter merge is also available as `merge_lora`.
 
 ## Architecture
 
@@ -160,7 +160,7 @@ A compilable example is available in [examples/generate.rs](examples/generate.rs
 - `src/text.rs`, `vae.rs`, `render.rs`: text, latent/image model stages and generation orchestration.
 - `src/sampling.rs`, `editing.rs`: typed CPU/GPU sampling, schedules, region crops and mask composition.
 - `src/gpu.rs`, `src/kernels/`, `winograd.rs`: Metal execution, checked activation shapes/precision and operation-specific kernels.
-- `src/lora.rs`: offline adapter merging.
+- `src/lora.rs`: native load-time overlay and explicit offline adapter folding.
 - `src/diagnostics.rs`, `microbench.rs`: raw tensor diagnostics and kernel benchmarks using the same engine.
 
 ## Development status

@@ -57,6 +57,7 @@ pub struct SessionConfig {
     pub(crate) weights: WeightOptions,
     pub(crate) gpu: GpuConfig,
     pub(crate) reuse_text: bool,
+    loras: Vec<(String, f32)>,
 }
 impl SessionConfig {
     pub fn new(preset: Preset) -> Result<Self> {
@@ -83,6 +84,16 @@ impl SessionConfig {
             "retained weights require resident policy without prefetch"
         );
         self.weights.keep_weights = enabled;
+        Ok(self)
+    }
+    /// Attach an adapter for every generation in this session, in insertion order.
+    pub fn with_lora(mut self, path: impl Into<String>, scale: f32) -> Result<Self> {
+        let path = path.into();
+        ensure!(
+            !path.is_empty() && scale.is_finite(),
+            "invalid LoRA specification"
+        );
+        self.loras.push((path, scale));
         Ok(self)
     }
     pub fn reuse_text(mut self, enabled: bool) -> Self {
@@ -140,6 +151,11 @@ impl SessionConfig {
                 dependency_barriers,
             },
             reuse_text: args.has("--reuse-text"),
+            loras: args
+                .loras
+                .iter()
+                .map(|(p, s)| (p.clone(), s.unwrap_or(1.0)))
+                .collect(),
         })
     }
 }
@@ -268,13 +284,14 @@ impl<'a> Session<'a> {
     pub fn new(checkpoint: &'a Checkpoint, config: SessionConfig) -> Result<Self> {
         let gpu = Rc::new(Gpu::new(config.gpu)?);
         let st = SafeTensors::deserialize(&checkpoint.mapping)?;
-        let weights = WeightStore::new(
+        let mut weights = WeightStore::new(
             gpu.clone(),
             st,
             &checkpoint.file,
             &checkpoint.mapping,
             config.weights.clone(),
         )?;
+        weights.apply_loras(&config.loras)?;
         Ok(Self {
             checkpoint,
             gpu,

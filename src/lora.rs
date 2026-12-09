@@ -1,4 +1,4 @@
-// Offline Kohya SDXL U-Net LoRA merge. No inference dependency or base mutation.
+// Native SDXL Kohya LoRA folding, shared by sessions and explicit offline merge.
 use crate::gpu::Gpu;
 use crate::util::{footprint, rss, size};
 use anyhow::{bail, ensure, Context, Result};
@@ -98,10 +98,14 @@ fn alias(key: &str) -> Option<String> {
     Some(format!("lora_unet_{base}_{t}"))
 }
 fn scale(t: TensorView) -> Result<f32> {
-    ensure!(t.shape().is_empty(), "alpha must be scalar");
+    ensure!(
+        t.shape().iter().product::<usize>() == 1,
+        "alpha must be scalar"
+    );
     let d = t.data();
     let v = match t.dtype() {
         Dtype::F16 => half::f16::from_bits(u16::from_le_bytes(d.try_into()?)).to_f32(),
+        Dtype::BF16 => half::bf16::from_bits(u16::from_le_bytes(d.try_into()?)).to_f32(),
         Dtype::F32 => f32::from_le_bytes(d.try_into()?),
         _ => bail!("unsupported alpha dtype"),
     };
@@ -114,8 +118,11 @@ fn dimensions(
     up: &TensorView,
 ) -> Result<(usize, usize, usize)> {
     ensure!(
-        [base, down, up].iter().all(|t| t.dtype() == Dtype::F16),
-        "LoRA merge requires FP16 weights"
+        base.dtype() == Dtype::F16
+            && [down, up]
+                .iter()
+                .all(|t| matches!(t.dtype(), Dtype::F16 | Dtype::BF16 | Dtype::F32)),
+        "LoRA requires FP16 base and floating point adapters"
     );
     let b = base.shape();
     let d = down.shape();
@@ -138,7 +145,240 @@ fn dimensions(
     );
     Ok((o, i, d[0]))
 }
-/// Merge a supported Kohya FP16 U-Net LoRA into a new checkpoint.
+type MergeJob<'a, 'b> = (
+    String,
+    TensorView<'a>,
+    TensorView<'b>,
+    TensorView<'b>,
+    usize,
+    usize,
+    usize,
+    f32,
+);
+
+// The SDXL checkpoint stores CLIP-G attention Q/K/V as a single matrix.
+// A Kohya text adapter addresses each projection separately.
+fn adapter_jobs<'a, 'b>(
+    st: &SafeTensors<'a>,
+    ad: &SafeTensors<'b>,
+    strength: f32,
+) -> Result<Vec<MergeJob<'a, 'b>>> {
+    ensure!(strength.is_finite(), "nonfinite strength");
+    let mut aliases = HashMap::<String, (&str, Option<usize>)>::new();
+    for k in st.names() {
+        if let Some(n) = alias(k) {
+            ensure!(aliases.insert(n, (k, None)).is_none(), "ambiguous alias");
+        }
+        if let Some(n) = k
+            .strip_prefix("model.diffusion_model.")
+            .and_then(|n| n.strip_suffix(".weight"))
+        {
+            aliases.insert(format!("lora_unet_{}", n.replace('.', "_")), (k, None));
+        }
+        if let Some(n) = k
+            .strip_prefix("conditioner.embedders.0.transformer.text_model.encoder.layers.")
+            .and_then(|n| n.strip_suffix(".weight"))
+        {
+            aliases.insert(
+                format!("lora_te1_text_model_encoder_layers_{}", n.replace('.', "_")),
+                (k, None),
+            );
+        }
+        if let Some(n) = k.strip_prefix("conditioner.embedders.1.model.transformer.resblocks.") {
+            let Some((layer, suffix)) = n.split_once('.') else {
+                continue;
+            };
+            let prefix = format!("lora_te2_text_model_encoder_layers_{layer}_");
+            if suffix == "attn.in_proj_weight" {
+                for (row, name) in ["q_proj", "k_proj", "v_proj"].into_iter().enumerate() {
+                    aliases.insert(format!("{prefix}self_attn_{name}"), (k, Some(row)));
+                }
+            } else {
+                let target = match suffix {
+                    "attn.out_proj.weight" => "self_attn_out_proj",
+                    "mlp.c_fc.weight" => "mlp_fc1",
+                    "mlp.c_proj.weight" => "mlp_fc2",
+                    _ => continue,
+                };
+                aliases.insert(format!("{prefix}{target}"), (k, None));
+            }
+        }
+    }
+    let mut jobs = Vec::new();
+    let mut used = std::collections::HashSet::new();
+    let mut destinations = std::collections::HashSet::new();
+    for k in ad.names() {
+        let Some(n) = k.strip_suffix(".lora_down.weight") else {
+            continue;
+        };
+        let (target, slice) = *aliases
+            .get(n)
+            .with_context(|| format!("unmapped LoRA {n}"))?;
+        ensure!(
+            destinations.insert((target, slice)),
+            "duplicate target {target}"
+        );
+        let dn = ad.tensor(k)?;
+        let un = format!("{n}.lora_up.weight");
+        let up = ad.tensor(&un)?;
+        let an = format!("{n}.alpha");
+        let alpha = if ad.names().contains(&an.as_str()) {
+            used.insert(an.clone());
+            Some(scale(ad.tensor(&an)?)?)
+        } else {
+            None
+        };
+        let full = st.tensor(target)?;
+        let w = if let Some(part) = slice {
+            let shape = full.shape();
+            ensure!(
+                full.dtype() == Dtype::F16 && shape.len() == 2 && shape[0] == 3 * shape[1],
+                "invalid CLIP-G fused QKV shape"
+            );
+            let span = shape[1] * shape[1] * 2;
+            TensorView::new(
+                full.dtype(),
+                vec![shape[1], shape[1]],
+                &full.data()[part * span..(part + 1) * span],
+            )?
+        } else {
+            full
+        };
+        let (o, i, r) = dimensions(&w, &dn, &up)?;
+        let s = strength * alpha.unwrap_or(r as f32) / r as f32;
+        ensure!(s.is_finite(), "nonfinite scale");
+        used.insert(k.to_string());
+        used.insert(un);
+        jobs.push((target.to_string(), w, dn, up, o, i, r, s));
+    }
+    ensure!(
+        !jobs.is_empty() && used.len() == ad.names().len(),
+        "unsupported or orphan adapter tensors: {} of {}",
+        ad.names().len() - used.len(),
+        ad.names().len()
+    );
+    jobs.sort_by_key(|j| j.1.data().as_ptr() as usize);
+    Ok(jobs)
+}
+
+fn float_data(t: &TensorView) -> Result<Vec<f32>> {
+    let v: Vec<f32> = match t.dtype() {
+        Dtype::F16 => t
+            .data()
+            .chunks_exact(2)
+            .map(|b| half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+            .collect(),
+        Dtype::BF16 => t
+            .data()
+            .chunks_exact(2)
+            .map(|b| half::bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+            .collect(),
+        Dtype::F32 => t
+            .data()
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect(),
+        _ => bail!("unsupported adapter dtype"),
+    };
+    ensure!(v.iter().all(|v| v.is_finite()), "nonfinite adapter weights");
+    Ok(v)
+}
+fn fold_weight(
+    g: &Gpu,
+    base: &[u8],
+    dn: &TensorView,
+    up: &TensorView,
+    o: usize,
+    i: usize,
+    r: usize,
+    s: f32,
+) -> Result<Vec<u8>> {
+    if s == 0. {
+        return Ok(base.to_vec());
+    }
+    let wb = g.data(base);
+    let half = dn.dtype() == Dtype::F16 && up.dtype() == Dtype::F16;
+    let (db, ub) = if half {
+        (g.data(dn.data()), g.data(up.data()))
+    } else {
+        (
+            g.data(crate::util::bytes(&float_data(dn)?)),
+            g.data(crate::util::bytes(&float_data(up)?)),
+        )
+    };
+    let p = [o as u32, i as u32, r as u32, s.to_bits()];
+    let tile = if half { 64 } else { 16 };
+    g.run(|c| {
+        g.encode(
+            c,
+            if half {
+                "lora_merge"
+            } else {
+                "lora_merge_float"
+            },
+            &[&ub, &db, &wb],
+            &p,
+            size(i.div_ceil(tile), o.div_ceil(tile)),
+            if half { 128 } else { 256 },
+            true,
+        )
+    })?;
+    g.flush()?;
+    let raw = unsafe { std::slice::from_raw_parts(wb.contents().cast::<u8>(), base.len()) };
+    ensure!(
+        raw.chunks_exact(2)
+            .all(|b| u16::from_le_bytes([b[0], b[1]]) & 0x7c00 != 0x7c00),
+        "nonfinite merged weight"
+    );
+    Ok(raw.to_vec())
+}
+
+/// Fold only targeted weights into a session-owned overlay. Each adapter is
+/// applied in CLI order with FP32 accumulation and FP16 rounding per adapter.
+/// The checkpoint mapping is never written and unchanged weights still stream.
+pub(crate) fn fold_adapters(
+    g: &Gpu,
+    st: &SafeTensors<'_>,
+    specs: &[(String, f32)],
+) -> Result<(HashMap<String, Vec<u8>>, serde_json::Value)> {
+    let mut overlay = HashMap::<String, Vec<u8>>::new();
+    let mut reports = Vec::new();
+    for (path, strength) in specs {
+        let map = unsafe { Mmap::map(&fs::File::open(path)?)? };
+        let ad = SafeTensors::deserialize(&map)?;
+        let jobs = adapter_jobs(st, &ad, *strength)?;
+        let count = jobs.len();
+        for (key, w, dn, up, o, i, r, s) in jobs {
+            if s == 0.0 {
+                continue;
+            }
+            let full = st.tensor(&key)?;
+            let offset = w.data().as_ptr() as usize - full.data().as_ptr() as usize;
+            let range = offset..offset + w.data().len();
+            let merged = objc::rc::autoreleasepool(|| {
+                fold_weight(
+                    g,
+                    overlay
+                        .get(&key)
+                        .map(|v| &v[range.clone()])
+                        .unwrap_or(w.data()),
+                    &dn,
+                    &up,
+                    o,
+                    i,
+                    r,
+                    s,
+                )
+            })?;
+            overlay.entry(key).or_insert_with(|| full.data().to_vec())[range]
+                .copy_from_slice(&merged);
+        }
+        reports.push(json!({"path": path, "scale": strength, "targets": count}));
+    }
+    Ok((overlay, json!(reports)))
+}
+
+/// Merge a supported Kohya SDXL LoRA into a new FP16 checkpoint.
 /// The destination must not exist. The input files are never modified.
 ///
 /// # Safety
@@ -158,54 +398,7 @@ pub unsafe fn merge_lora(
     let adapter_file = fs::File::open(adapter_path)?;
     let am = unsafe { Mmap::map(&adapter_file)? };
     let ad = SafeTensors::deserialize(&am)?;
-    let mut aliases = HashMap::new();
-    for k in st.names() {
-        if let Some(n) = alias(k) {
-            ensure!(aliases.insert(n, k).is_none(), "ambiguous alias");
-        }
-        if let Some(n) = k
-            .strip_prefix("model.diffusion_model.")
-            .and_then(|n| n.strip_suffix(".weight"))
-        {
-            aliases.insert(format!("lora_unet_{}", n.replace('.', "_")), k);
-        }
-    }
-    let mut jobs = Vec::new();
-    let mut used = std::collections::HashSet::new();
-    let mut destinations = std::collections::HashSet::new();
-    for k in ad.names() {
-        let Some(n) = k.strip_suffix(".lora_down.weight") else {
-            continue;
-        };
-        let target = *aliases
-            .get(n)
-            .with_context(|| format!("unmapped LoRA {n}"))?;
-        ensure!(destinations.insert(target), "duplicate target {target}");
-        let dn = ad.tensor(k)?;
-        let un = format!("{n}.lora_up.weight");
-        let up = ad.tensor(&un)?;
-        let an = format!("{n}.alpha");
-        let alpha = if ad.names().contains(&an.as_str()) {
-            used.insert(an.clone());
-            Some(scale(ad.tensor(&an)?)?)
-        } else {
-            None
-        };
-        let w = st.tensor(target)?;
-        let (o, i, r) = dimensions(&w, &dn, &up)?;
-        let s = strength * alpha.unwrap_or(r as f32) / r as f32;
-        ensure!(s.is_finite(), "nonfinite scale");
-        used.insert(k.to_string());
-        used.insert(un);
-        jobs.push((target, w, dn, up, o, i, r, s));
-    }
-    ensure!(
-        !jobs.is_empty() && used.len() == ad.names().len(),
-        "unsupported or orphan adapter tensors: {} of {}",
-        ad.names().len() - used.len(),
-        ad.names().len()
-    );
-    jobs.sort_by_key(|j| j.1.data().as_ptr() as usize);
+    let jobs = adapter_jobs(&st, &ad, strength)?;
     let out = std::path::Path::new(output_path);
     ensure!(!out.exists(), "output exists");
     let temp = out.with_extension("safetensors.partial");
@@ -220,31 +413,11 @@ pub unsafe fn merge_lora(
         let t = Instant::now();
         let mut patched = 0u64;
         for (key, w, dn, up, o, i, r, s) in jobs.iter() {
-            let wb = g.data(w.data());
-            let db = g.data(dn.data());
-            let ub = g.data(up.data());
-            let p = [*o as u32, *i as u32, *r as u32, s.to_bits()];
-            g.run(|c| {
-                g.encode(
-                    c,
-                    "lora_merge",
-                    &[&ub, &db, &wb],
-                    &p,
-                    size(i.div_ceil(64), o.div_ceil(64)),
-                    128,
-                    true,
-                )
-            })?;
-            g.flush()?;
             let raw =
-                unsafe { std::slice::from_raw_parts(wb.contents().cast::<u8>(), w.data().len()) };
-            ensure!(
-                raw.chunks_exact(2)
-                    .all(|b| u16::from_le_bytes([b[0], b[1]]) & 0x7c00 != 0x7c00),
-                "nonfinite merged weight {key}"
-            );
+                objc::rc::autoreleasepool(|| fold_weight(&g, w.data(), dn, up, *o, *i, *r, *s))
+                    .with_context(|| format!("fold {key}"))?;
             let offset = w.data().as_ptr() as usize - base.as_ptr() as usize;
-            file.write_all_at(raw, offset as u64)?;
+            file.write_all_at(&raw, offset as u64)?;
             patched += raw.len() as u64;
         }
         file.flush()?;
@@ -357,6 +530,31 @@ mod tests {
         let merged = fs::read(&paths[2])?;
         let actual = SafeTensors::deserialize(&merged)?;
         assert_eq!(actual.tensor(key)?.data(), half_bytes(&expected));
+        let g = Gpu::new(crate::gpu::GpuConfig::default())?;
+        let base_st = SafeTensors::deserialize(&base)?;
+        let (overlay, report) = fold_adapters(&g, &base_st, &[(paths[1].clone(), 0.5)])?;
+        assert_eq!(overlay[key], half_bytes(&expected));
+        assert_eq!(report[0]["targets"], 1);
+        let (zero, _) = fold_adapters(&g, &base_st, &[(paths[1].clone(), 0.)])?;
+        assert!(zero.is_empty());
+        let (both, _) = fold_adapters(
+            &g,
+            &base_st,
+            &[(paths[1].clone(), 0.5), (paths[1].clone(), -0.25)],
+        )?;
+        let expected_both: Vec<_> = expected
+            .iter()
+            .enumerate()
+            .map(|(j, &x)| {
+                let row = j / i;
+                let col = j % i;
+                let sum = (0..r)
+                    .map(|k| up[row * r + k] * dn[k * i + col])
+                    .sum::<f32>();
+                half::f16::from_f32(x).to_f32() - 0.125 * sum
+            })
+            .collect();
+        assert_eq!(both[key], half_bytes(&expected_both));
         assert_eq!(actual.tensor("untouched")?.data(), unchanged);
         let header = 8 + u64::from_le_bytes(base[..8].try_into()?) as usize;
         assert_eq!(&base[..header], &merged[..header]);
@@ -364,6 +562,45 @@ mod tests {
         assert_eq!(fs::read(&paths[1])?, adapter);
         assert!(unsafe { merge_lora(&paths[0], &paths[1], &paths[2], 0.5) }.is_err());
         assert!(!d.0.join("merged.safetensors.partial").exists());
+        Ok(())
+    }
+    #[test]
+    fn clip_g_slices_and_float_adapter() -> Result<()> {
+        use safetensors::tensor::serialize;
+        let key = "conditioner.embedders.1.model.transformer.resblocks.0.attn.in_proj_weight";
+        let w = vec![0u8; 3 * 2 * 2 * 2];
+        let base = serialize([(key, TensorView::new(Dtype::F16, vec![6, 2], &w)?)], None)?;
+        let a = [0.5f32, 0.25];
+        let b = [0.25f32, 0.5];
+        let adapter = serialize(
+            [
+                (
+                    "lora_te2_text_model_encoder_layers_0_self_attn_k_proj.lora_down.weight",
+                    TensorView::new(Dtype::F32, vec![1, 2], crate::util::bytes(&a))?,
+                ),
+                (
+                    "lora_te2_text_model_encoder_layers_0_self_attn_k_proj.lora_up.weight",
+                    TensorView::new(Dtype::F32, vec![2, 1], crate::util::bytes(&b))?,
+                ),
+            ],
+            None,
+        )?;
+        let base = SafeTensors::deserialize(&base)?;
+        let ad = SafeTensors::deserialize(&adapter)?;
+        let jobs = adapter_jobs(&base, &ad, 1.)?;
+        assert_eq!(jobs.len(), 1);
+        let (_, w, dn, up, o, i, r, s) = &jobs[0];
+        assert_eq!(
+            w.data().as_ptr() as usize - base.tensor(key)?.data().as_ptr() as usize,
+            8
+        );
+        let g = Gpu::new(crate::gpu::GpuConfig::default())?;
+        let result = fold_weight(&g, w.data(), dn, up, *o, *i, *r, *s)?;
+        let expected: Vec<u16> = [0.125, 0.0625, 0.25, 0.125]
+            .into_iter()
+            .map(|v| half::f16::from_f32(v).to_bits())
+            .collect();
+        assert_eq!(result, crate::util::bytes(&expected));
         Ok(())
     }
     #[test]

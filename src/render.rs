@@ -230,6 +230,7 @@ pub fn run(
     let mut step_seconds = Vec::new();
     let mut r = json!({"checkpoint":checkpoint,"size":[w,h],"steps":steps,"requested_steps":requested_steps,"img2img":init.is_some(),"mask":mask_path,"mask_mode":if mask.is_some(){Some("latent pin + pixel composite")}else{None},"strength":if init.is_some(){Some(strength)}else{None},"vae_encode_seconds":encode_seconds,"text_peak_bytes":text_peak,"clip_chunks":chunks,"context_tokens":chunks*77,"vae_encode_peak_bytes":encode_peak,"scratch_reuse":model.g.reuse_scratch,"cfg":cfg,"cfg_end":cfg_end,"seed":seed,"prompt":prompt,"negative_prompt":negative,"text_seconds_including_load":text_time,"sampler":sampler.name(),"scheduler":if schedule_path.is_some(){"explicit"}else{scheduler.name()},"schedule_path":schedule_path,"sigmas":sigmas,"timesteps":times,"status":"running"});
     crate::metrics::add_config(&mut r, model);
+    r["loras"] = model.weights.lora_report.clone();
     r["text_cache_hit"] = json!(text_cache_hit);
     r["tokenizer_seconds"] = json!(tokenizer_time);
     r["text_total_seconds"] = json!(text_total);

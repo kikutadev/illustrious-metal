@@ -35,6 +35,8 @@ const VALUES: &[&str] = &[
     "--latent-checkpoint-every",
     "--mac-budget",
     "--mask",
+    "--lora",
+    "--lora-scale",
     "--negative",
     "--pooled",
     "--pooled-negative",
@@ -131,6 +133,7 @@ const STREAM: &str = "--flash --attn-rows 512 --mac-budget 3000000000 --batch-co
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Options {
     entries: HashMap<String, Option<String>>,
+    pub(crate) loras: Vec<(String, Option<f32>)>,
 }
 impl Options {
     pub(crate) fn parse(tokens: &[String]) -> Result<Self> {
@@ -141,7 +144,10 @@ impl Options {
             let (key, inline) = token
                 .split_once('=')
                 .map_or((token.as_str(), None), |(k, v)| (k, Some(v)));
-            ensure!(!out.entries.contains_key(key), "duplicate option {key}");
+            ensure!(
+                matches!(key, "--lora" | "--lora-scale") || !out.entries.contains_key(key),
+                "duplicate option {key}"
+            );
             let value = if VALUES.contains(&key) {
                 let v = if let Some(v) = inline {
                     v.to_owned()
@@ -162,7 +168,26 @@ impl Options {
                 ensure!(inline.is_none(), "{key} is a switch, not a value option");
                 None
             };
-            out.entries.insert(key.to_owned(), value);
+            match key {
+                "--lora" => {
+                    let path = value.unwrap();
+                    ensure!(!path.is_empty(), "empty LoRA path");
+                    out.loras.push((path, None));
+                }
+                "--lora-scale" => {
+                    let (_, scale) = out
+                        .loras
+                        .last_mut()
+                        .context("--lora-scale requires a preceding --lora")?;
+                    ensure!(scale.is_none(), "duplicate LoRA scale");
+                    let v: f32 = value.unwrap().parse()?;
+                    ensure!(v.is_finite(), "nonfinite LoRA scale");
+                    *scale = Some(v);
+                }
+                _ => {
+                    out.entries.insert(key.to_owned(), value);
+                }
+            }
             i += 1;
         }
         Ok(out)

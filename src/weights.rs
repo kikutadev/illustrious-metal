@@ -71,6 +71,8 @@ pub(crate) struct WeightStore<'a> {
     weight_copy_seconds: Cell<f64>,
     weight_copy_bytes: Cell<u64>,
     st: SafeTensors<'a>,
+    overlays: HashMap<String, Vec<u8>>,
+    pub(crate) lora_report: serde_json::Value,
     cached_bytes: Cell<u64>,
     weights: RefCell<HashMap<(String, Layout), Buffer>>,
 }
@@ -101,10 +103,18 @@ impl<'a> WeightStore<'a> {
             weight_copy_seconds: Cell::new(0.),
             weight_copy_bytes: Cell::new(0),
             st,
+            overlays: HashMap::new(),
+            lora_report: serde_json::json!([]),
             cached_bytes: Cell::new(0),
             weights: RefCell::new(HashMap::new()),
             options,
         })
+    }
+    pub(crate) fn apply_loras(&mut self, specs: &[(String, f32)]) -> Result<()> {
+        let (overlay, report) = crate::lora::fold_adapters(&self.g, &self.st, specs)?;
+        self.overlays = overlay;
+        self.lora_report = report;
+        Ok(())
     }
     pub(crate) fn cache(
         &self,
@@ -149,7 +159,13 @@ impl<'a> WeightStore<'a> {
     pub(crate) fn weight_data(&self, src: &[u8]) -> Result<Buffer> {
         use std::os::unix::fs::FileExt;
         if let Some((file, mapping)) = self.weight_file {
-            if src.len() >= 1024 * 1024 {
+            // Overlay buffers are owned separately, never read their old checkpoint bytes.
+            let offset = (src.as_ptr() as usize).checked_sub(mapping.as_ptr() as usize);
+            if src.len() >= 1024 * 1024
+                && offset
+                    .and_then(|o| o.checked_add(src.len()))
+                    .is_some_and(|end| end <= mapping.len())
+            {
                 let offset = (src.as_ptr() as usize)
                     .checked_sub(mapping.as_ptr() as usize)
                     .context("weight must belong to checkpoint mapping")?;
@@ -192,7 +208,12 @@ impl<'a> WeightStore<'a> {
         Ok(b)
     }
     pub(crate) fn fp16(&self, name: &str) -> Result<TensorView<'_>> {
-        check_fp16(self.st.tensor(name).with_context(|| name.to_owned())?, name)
+        let t = check_fp16(self.st.tensor(name).with_context(|| name.to_owned())?, name)?;
+        if let Some(data) = self.overlays.get(name) {
+            Ok(TensorView::new(Dtype::F16, t.shape().to_vec(), data)?)
+        } else {
+            Ok(t)
+        }
     }
     pub(crate) fn exact(&self, name: &str, shape: &[usize]) -> Result<TensorView<'_>> {
         let t = self.fp16(name)?;
