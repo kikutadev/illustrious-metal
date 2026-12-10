@@ -1,0 +1,49 @@
+{
+  "1": {
+    "class_type": "IllustriousMetalGenerate",
+    "inputs": {
+      "checkpoint": "wai-v17.safetensors",
+      "positive": "masterpiece, best quality, amazing quality, anime illustration, solo, adult woman, upper body, looking back at viewer, playful confident smile, small nose, vivid green eyes, long dark navy hair, flowing hair with wisps, ivory wool coat, crimson scarf, brass hairpin, hands holding a folded letter, cold winter dusk, dark blue negative space on left, off-center composition, warm rim light, reflected blue light, detailed iris, expressive fine lineart, layered painterly shading, subtle fabric texture, snowflakes in background, muted color palette",
+      "negative": "worst quality, low quality, lowres, bad anatomy, bad hands, extra fingers, fused fingers, distorted face, long chin, plastic skin, flat lighting, excessive bloom, clutter, text, watermark, logo",
+      "width": 768,
+      "height": 1024,
+      "seed": 528119,
+      "steps": 16,
+      "cfg": 5,
+      "sampler": "dpmpp_2m",
+      "scheduler": "karras",
+      "loras": [
+        "4",
+        0
+      ]
+    }
+  },
+  "2": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "1",
+        0
+      ],
+      "filename_prefix": "illustrious-winter"
+    }
+  },
+  "3": {
+    "class_type": "IllustriousMetalLoRA",
+    "inputs": {
+      "lora_name": "smooth-booster-v3.safetensors",
+      "strength": 0.5
+    }
+  },
+  "4": {
+    "class_type": "IllustriousMetalLoRA",
+    "inputs": {
+      "lora_name": "facelightup-xl-v20.safetensors",
+      "strength": 0.5,
+      "previous": [
+        "3",
+        0
+      ]
+    }
+  }
+}

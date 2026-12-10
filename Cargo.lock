@@ -251,6 +251,7 @@ dependencies = [
  "regex",
  "safetensors",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -98,6 +98,7 @@ pub(crate) struct WeightStore<'a> {
     weight_copy_bytes: Cell<u64>,
     st: SafeTensors<'a>,
     overlays: HashMap<String, Vec<u8>>,
+    adapter_overlay: Option<crate::lora::AdapterOverlay>,
     pub(crate) lora_report: serde_json::Value,
     cached_bytes: Cell<u64>,
     weights: RefCell<HashMap<(String, Layout), Buffer>>,
@@ -131,6 +132,7 @@ impl<'a> WeightStore<'a> {
             weight_copy_bytes: Cell::new(0),
             st,
             overlays,
+            adapter_overlay: None,
             lora_report: serde_json::json!([]),
             cached_bytes: Cell::new(0),
             weights: RefCell::new(HashMap::new()),
@@ -139,7 +141,7 @@ impl<'a> WeightStore<'a> {
     }
     pub(crate) fn apply_loras(&mut self, specs: &[(String, f32)]) -> Result<()> {
         let (overlay, report) = crate::lora::fold_adapters(&self.g, &self.st, specs)?;
-        self.overlays.extend(overlay);
+        self.adapter_overlay = Some(overlay);
         self.lora_report = report;
         Ok(())
     }
@@ -185,6 +187,26 @@ impl<'a> WeightStore<'a> {
     // Small tensors retain the mmap copy path to avoid per-tensor syscall overhead.
     pub(crate) fn weight_data(&self, src: &[u8]) -> Result<Buffer> {
         use std::os::unix::fs::FileExt;
+        if self.options.direct && src.len() >= 1024 * 1024 {
+            if let Some((file, offset)) = self.adapter_overlay.as_ref().and_then(|a| a.source(src))
+            {
+                let start = Instant::now();
+                let b = self.g.alloc(src.len());
+                let dst =
+                    unsafe { std::slice::from_raw_parts_mut(b.contents().cast::<u8>(), src.len()) };
+                if let Some(reader) = &self.weight_reader {
+                    reader.read(file, dst, offset)?;
+                } else {
+                    file.read_exact_at(dst, offset)?;
+                }
+                self.direct_read_bytes
+                    .set(self.direct_read_bytes.get() + src.len() as u64);
+                self.direct_read_calls.set(self.direct_read_calls.get() + 1);
+                self.direct_read_seconds
+                    .set(self.direct_read_seconds.get() + start.elapsed().as_secs_f64());
+                return Ok(b);
+            }
+        }
         if let Some((file, mapping)) = self.weight_file {
             // Overlay buffers are owned separately, never read their old checkpoint bytes.
             let offset = (src.as_ptr() as usize).checked_sub(mapping.as_ptr() as usize);
@@ -236,7 +258,9 @@ impl<'a> WeightStore<'a> {
     }
     pub(crate) fn fp16(&self, name: &str) -> Result<TensorView<'_>> {
         let t = self.st.tensor(name).with_context(|| name.to_owned())?;
-        if let Some(data) = self.overlays.get(name) {
+        if let Some(data) = self.adapter_overlay.as_ref().and_then(|a| a.get(name)) {
+            check_fp16(TensorView::new(Dtype::F16, t.shape().to_vec(), data)?, name)
+        } else if let Some(data) = self.overlays.get(name) {
             check_fp16(TensorView::new(Dtype::F16, t.shape().to_vec(), data)?, name)
         } else {
             check_fp16(t, name)
@@ -309,6 +333,7 @@ impl<'a> WeightStore<'a> {
     pub(crate) fn metrics(&self) -> serde_json::Value {
         let mut r = serde_json::json!({
             "direct_weight_read":self.weight_file.is_some(),
+            "lora_file_overlay_bytes":self.adapter_overlay.as_ref().map_or(0, |a| a.bytes()),
             "direct_read_bytes":self.direct_read_bytes.get(),
             "direct_read_calls":self.direct_read_calls.get(),
             "direct_read_seconds":self.direct_read_seconds.get(),

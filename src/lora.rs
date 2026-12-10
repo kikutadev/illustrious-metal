@@ -107,6 +107,9 @@ fn scale(t: TensorView) -> Result<f32> {
         Dtype::F16 => half::f16::from_bits(u16::from_le_bytes(d.try_into()?)).to_f32(),
         Dtype::BF16 => half::bf16::from_bits(u16::from_le_bytes(d.try_into()?)).to_f32(),
         Dtype::F32 => f32::from_le_bytes(d.try_into()?),
+        Dtype::F64 => f64::from_le_bytes(d.try_into()?) as f32,
+        Dtype::I64 => i64::from_le_bytes(d.try_into()?) as f32,
+        Dtype::I32 => i32::from_le_bytes(d.try_into()?) as f32,
         _ => bail!("unsupported alpha dtype"),
     };
     ensure!(v.is_finite(), "nonfinite alpha");
@@ -333,6 +336,35 @@ fn fold_weight(
     Ok(raw.to_vec())
 }
 
+/// A private, file-backed overlay. Clean file pages can be reclaimed; only
+/// the current merge's working buffers need anonymous memory.
+pub(crate) struct AdapterOverlay {
+    file: Option<fs::File>,
+    mapping: Option<Mmap>,
+    ranges: HashMap<String, std::ops::Range<usize>>,
+}
+impl AdapterOverlay {
+    pub(crate) fn get(&self, key: &str) -> Option<&[u8]> {
+        self.mapping.as_ref()?.get(self.ranges.get(key)?.clone())
+    }
+    pub(crate) fn source(&self, data: &[u8]) -> Option<(&fs::File, u64)> {
+        let map = self.mapping.as_ref()?;
+        let offset = (data.as_ptr() as usize).checked_sub(map.as_ptr() as usize)?;
+        if offset.checked_add(data.len())? <= map.len() {
+            Some((self.file.as_ref()?, offset as u64))
+        } else {
+            None
+        }
+    }
+    pub(crate) fn bytes(&self) -> usize {
+        self.mapping.as_ref().map_or(0, |m| m.len())
+    }
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+}
+
 /// Fold only targeted weights into a session-owned overlay. Each adapter is
 /// applied in CLI order with FP32 accumulation and FP16 rounding per adapter.
 /// The checkpoint mapping is never written and unchanged weights still stream.
@@ -340,8 +372,13 @@ pub(crate) fn fold_adapters(
     g: &Gpu,
     st: &SafeTensors<'_>,
     specs: &[(String, f32)],
-) -> Result<(HashMap<String, Vec<u8>>, serde_json::Value)> {
-    let mut overlay = HashMap::<String, Vec<u8>>::new();
+) -> Result<(AdapterOverlay, serde_json::Value)> {
+    let mut overlay = AdapterOverlay {
+        file: None,
+        mapping: None,
+        ranges: HashMap::new(),
+    };
+    let mut end = 0usize;
     let mut reports = Vec::new();
     for (path, strength) in specs {
         let map = unsafe { Mmap::map(&fs::File::open(path)?)? };
@@ -353,7 +390,8 @@ pub(crate) fn fold_adapters(
             // SDXL uses CLIP-L's penultimate hidden state (text.rs: layers 0..11).
             // Some checkpoints, including WAI v17, store NaNs in the unused final layer.
             // Keep those weights untouched; never suppress errors in active layers.
-            if key.starts_with("conditioner.embedders.0.transformer.text_model.encoder.layers.11.") {
+            if key.starts_with("conditioner.embedders.0.transformer.text_model.encoder.layers.11.")
+            {
                 inactive += 1;
                 continue;
             }
@@ -362,14 +400,21 @@ pub(crate) fn fold_adapters(
             }
             let full = st.tensor(&key)?;
             let offset = w.data().as_ptr() as usize - full.data().as_ptr() as usize;
-            let range = offset..offset + w.data().len();
+            let len = w.data().len();
+            if overlay.file.is_none() {
+                overlay.file = Some(tempfile::tempfile()?);
+            }
+            let file = overlay.file.as_ref().unwrap();
+            let prior = overlay.ranges.get(&key);
+            let mut previous = Vec::new();
+            if let Some(range) = prior {
+                previous.resize(len, 0);
+                file.read_exact_at(&mut previous, (range.start + offset) as u64)?;
+            }
             let merged = objc::rc::autoreleasepool(|| {
                 fold_weight(
                     g,
-                    overlay
-                        .get(&key)
-                        .map(|v| &v[range.clone()])
-                        .unwrap_or(w.data()),
+                    if prior.is_some() { &previous } else { w.data() },
                     &dn,
                     &up,
                     o,
@@ -377,17 +422,43 @@ pub(crate) fn fold_adapters(
                     r,
                     s,
                 )
-            }).with_context(|| format!("fold adapter {path}, target {key}, shape {o}x{i}, rank {r}"))?;
-            overlay.entry(key).or_insert_with(|| full.data().to_vec())[range]
-                .copy_from_slice(&merged);
+            })
+            .with_context(|| {
+                format!("fold adapter {path}, target {key}, shape {o}x{i}, rank {r}")
+            })?;
+            let start = if let Some(range) = prior {
+                range.start
+            } else {
+                let start = end;
+                end = end
+                    .checked_add(full.data().len())
+                    .context("overlay too large")?;
+                // Only split CLIP-G QKV needs to retain untouched slices.
+                if offset != 0 || len != full.data().len() {
+                    file.write_all_at(full.data(), start as u64)?;
+                }
+                overlay.ranges.insert(key, start..end);
+                start
+            };
+            file.write_all_at(&merged, (start + offset) as u64)?;
         }
         reports.push(json!({"path": path, "scale": strength, "targets": count, "inactive_clip_l_targets": inactive}));
+    }
+    if let Some(file) = &overlay.file {
+        // write_all_at completed synchronously. Mapping observes the same file's
+        // coherent page cache; no durability sync is needed for an unlinked cache.
+        // Private anonymous temporary file; no writes after the map is created.
+        overlay.mapping = Some(unsafe { Mmap::map(file)? });
     }
     Ok((overlay, json!(reports)))
 }
 
 /// Validate every adapter tensor against the exact checkpoint without a GPU or merge.
-pub(crate) fn inspect_lora(base_path: &str, adapter_path: &str, strength: f32) -> Result<serde_json::Value> {
+pub(crate) fn inspect_lora(
+    base_path: &str,
+    adapter_path: &str,
+    strength: f32,
+) -> Result<serde_json::Value> {
     let base_file = fs::File::open(base_path)?;
     let adapter_file = fs::File::open(adapter_path)?;
     // As with inference, both input files must remain immutable while mapped.
@@ -576,7 +647,7 @@ mod tests {
         let g = Gpu::new(crate::gpu::GpuConfig::default())?;
         let base_st = SafeTensors::deserialize(&base)?;
         let (overlay, report) = fold_adapters(&g, &base_st, &[(paths[1].clone(), 0.5)])?;
-        assert_eq!(overlay[key], half_bytes(&expected));
+        assert_eq!(overlay.get(key).unwrap(), half_bytes(&expected));
         assert_eq!(report[0]["targets"], 1);
         let (zero, _) = fold_adapters(&g, &base_st, &[(paths[1].clone(), 0.)])?;
         assert!(zero.is_empty());
@@ -597,7 +668,7 @@ mod tests {
                 half::f16::from_f32(x).to_f32() - 0.125 * sum
             })
             .collect();
-        assert_eq!(both[key], half_bytes(&expected_both));
+        assert_eq!(both.get(key).unwrap(), half_bytes(&expected_both));
         assert_eq!(actual.tensor("untouched")?.data(), unchanged);
         let header = 8 + u64::from_le_bytes(base[..8].try_into()?) as usize;
         assert_eq!(&base[..header], &merged[..header]);
@@ -614,19 +685,39 @@ mod tests {
         let w = [0x00, 0x7e];
         let base = serialize([(key, TensorView::new(Dtype::F16, vec![1, 1], &w)?)], None)?;
         let val = 1.0f32.to_le_bytes();
-        let adapter = serialize([
-            ("lora_te1_text_model_encoder_layers_11_mlp_fc1.lora_down.weight", TensorView::new(Dtype::F32, vec![1, 1], &val)?),
-            ("lora_te1_text_model_encoder_layers_11_mlp_fc1.lora_up.weight", TensorView::new(Dtype::F32, vec![1, 1], &val)?),
-        ], None)?;
+        let adapter = serialize(
+            [
+                (
+                    "lora_te1_text_model_encoder_layers_11_mlp_fc1.lora_down.weight",
+                    TensorView::new(Dtype::F32, vec![1, 1], &val)?,
+                ),
+                (
+                    "lora_te1_text_model_encoder_layers_11_mlp_fc1.lora_up.weight",
+                    TensorView::new(Dtype::F32, vec![1, 1], &val)?,
+                ),
+            ],
+            None,
+        )?;
         struct Temp(std::path::PathBuf);
         impl Drop for Temp {
-            fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
         }
-        let file = Temp(std::env::temp_dir().join(format!("illustrious-inactive-clip-{}-{}.safetensors", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos())));
+        let file = Temp(
+            std::env::temp_dir().join(format!(
+                "illustrious-inactive-clip-{}-{}.safetensors",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos()
+            )),
+        );
         fs::write(&file.0, adapter)?;
         let st = SafeTensors::deserialize(&base)?;
         let g = Gpu::new(crate::gpu::GpuConfig::default())?;
-        let (overlay, report) = fold_adapters(&g, &st, &[(file.0.to_string_lossy().into_owned(), 1.0)])?;
+        let (overlay, report) =
+            fold_adapters(&g, &st, &[(file.0.to_string_lossy().into_owned(), 1.0)])?;
         assert!(overlay.is_empty());
         assert_eq!(report[0]["targets"], 1);
         assert_eq!(report[0]["inactive_clip_l_targets"], 1);
@@ -669,6 +760,14 @@ mod tests {
             .map(|v| half::f16::from_f32(v).to_bits())
             .collect();
         assert_eq!(result, crate::util::bytes(&expected));
+        Ok(())
+    }
+    #[test]
+    fn integer_alpha_is_supported() -> Result<()> {
+        let raw = 4i64.to_le_bytes();
+        assert_eq!(scale(TensorView::new(Dtype::I64, vec![], &raw)?)?, 4.0);
+        let raw = 2i32.to_le_bytes();
+        assert_eq!(scale(TensorView::new(Dtype::I32, vec![1], &raw)?)?, 2.0);
         Ok(())
     }
     #[test]

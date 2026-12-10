@@ -11,11 +11,32 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - Build a public gallery of original, visually reviewed generated art with reproducible prompts and settings, not copies of private reference images or model weights. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
+## Iterative validation — 2026-12-11
+
+Completed real ComfyUI 0.37.0 (`6d9d95e4515c243c4e81d3cde99164c8bd866056`, PyTorch 2.15.0) API execution of the native generation node, two chained real LoRAs, ordinary SaveImage, and masked editing. The 512×512 masked graph preserves all 196,608 unmasked pixels exactly and changes the masked region. The bridge is whole-image based, not a KSampler drop-in. See [ComfyUI instructions](../comfyui_illustrious_metal/README.md) and [gallery](../gallery/README.md).
+
+| Iteration | Observation → change → checked result |
+|---|---|
+| 1 | Prior 4-step real ComfyUI smoke succeeded but art was unusable; moved to 768×1024 / 12-step real graphs and visually reviewed the outputs. |
+| 2 | Real rank-32 detail adapter raised process peak from 3.04 to 8.60 GiB; folded only targeted weights into an anonymous temporary file and streamed the overlay. Same PNG and latent hashes, 3.02 GiB peak. |
+| 3 | First file overlay took 79.31 s; removed unnecessary durable sync for unlinked scratch file. Exact same outputs, 64.54 s / 3.16 GiB. |
+| 4 | FaceLightUp v2 failed structural validation (`unsupported alpha dtype`); actual metadata had 788 I64 scalar alphas. Support integer scalar alpha (and F64), regression test, real render completed. |
+| 5 | Bridge had no step progress or file replacement invalidation; forwarded native progress and added stat signatures for model/adapter/binary/tokenizer, unit tests and real graphs succeeded. |
+| 6 | Smooth Booster v3 and FaceLightUp v2 both map 788 U-Net targets; validate single, paired and varied strengths. Real matrix at 256×256 / 2 steps: zero adapters byte-identical to no adapter; 0.5, 1.0 and paired outputs distinct. |
+| 7 | Standard MPS comparison needed actual graph, not stubs; native and KSampler both succeeded with two adapters, 31.79/31.57 s. Seed-matched, not initial-noise-matched; visual comparison only. |
+| 8 | Need useful standard Comfy image integration; add IMAGE/MASK edit node, verify actual LoadImage/LoadImageMask → Edit → SaveImage graph and exact outside-mask pixels. |
+| 9 | Overlay direct reader ignored configured read threads; honor existing parallel reader. Four-thread run 65.10 s / 3.02 GiB, PNG and latent exactly equal; no demonstrated speed improvement, keep one-thread default. |
+| 10 | Winter composition with actual single/dual adapters reviewed. Smooth improves material definition; face lighting lifts shadows. Large snowflake motifs dominate; revised prompt reduces them, but introduces red color bleed on the cheek. A native 256×256 crop edit (9 active steps, 6.82 s) preserved all 780,678 black-mask pixels, but did not remove the color artifact; rejected both refined outputs from the public gallery. Keep matched gallery examples and distinguish quality from compatibility. |
+
+The original rain adapter PNG SHA256 is `030c5fd890eada7d6f017296cc30c5d8a1cc5683f071b3cc96f1cece077e4346`, latent SHA256 `99d297c21c3e4eede002c54843ea222973ebc0a803dc723c25799019f0969a5c`; identical with both file-backed variants and four read threads. Results are single runs; host load can vary. Temporary disk footprint is about 5.43 GiB for this adapter's folded targets, automatically unlinked; this is a memory/disk trade-off, not elimination of all extra resources. Keep exact FP16 rounding per adapter. Real popular style adapter Couture Craze IL was identified, but its source download returned HTTP 401; no style compatibility claim. Next: style adapter coverage, independent model/CLIP strengths and graph-level sampler compatibility.
+
 ## Next validation pass
 
-- Run a real ComfyUI graph using the installed native nodes, LoRA chain and SaveImage; record actual execution rather than relying on stubs.
-- Extend the gallery with a second original composition emphasizing expressive gaze, deliberate negative space, selective texture and directional light; test an Illustrious-specific adapter and retain comparable settings.
-- Investigate the actual CPU overlay footprint and compare existing matched external-engine results visually; do not claim a quality win from numeric parity alone.
+Acceptance for the iterative pass: verify the real graph, review actual gallery images, test additional adapters and strengths, and reduce LoRA overlay memory without changing output bytes. Record successful and failed experiments separately; no unverified quality or speed claims.
+
+- Extend real ComfyUI coverage to graph-level sampler interoperability, separate CLIP/U-Net strengths, repeated queues and additional image workflows.
+- Continue gallery with original character studies, focusing on expressive gaze, deliberate negative space, selective texture and directional light; validate popular style adapters and retain comparable settings.
+- Compare matched noise/sigmas across external engines on more scenes; continue profiling overlay construction and per-step I/O. Do not claim a quality win from numeric parity alone.
 
 ## Initial integration and real adapter preflight (2026-12-10)
 
