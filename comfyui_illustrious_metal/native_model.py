@@ -91,7 +91,8 @@ def _check_model(patcher, checkpoint, wrapped=False):
     if type(patcher.model) is not model_base.SDXL or patcher.model.model_type != model_base.ModelType.EPS:
         raise ValueError("Native MODEL requires an SDXL EPS base checkpoint")
     init = getattr(patcher,"cached_patcher_init",None)
-    if not init or not init[1] or Path(init[1][0]).resolve() != Path(checkpoint).resolve():
+    source = getattr(patcher.model,"native_checkpoint",None) or (init[1][0] if init and init[1] else None)
+    if source is None or Path(source).resolve() != Path(checkpoint).resolve():
         raise ValueError("Native checkpoint must be the same standard CheckpointLoaderSimple file")
     for key in ("patches","object_patches","hook_patches","weight_wrapper_patches"):
         if getattr(patcher,key,None):
@@ -101,8 +102,12 @@ def _check_model(patcher, checkpoint, wrapped=False):
     options = patcher.model_options.get("transformer_options",{})
     if options.get("patches") or options.get("patches_replace"):
         raise ValueError("Existing transformer patches are unsupported")
-    if not wrapped and (getattr(patcher,"wrappers",{}) or options.get("wrappers")):
-        raise ValueError("Existing MODEL wrappers are unsupported")
+    for table in (getattr(patcher,"wrappers",{}),options.get("wrappers",{})):
+        for kind, groups in table.items():
+            if groups and (not wrapped or kind not in ("outer_sample","diffusion_model") or set(groups)!={"illustrious_metal"}):
+                raise ValueError("Other MODEL wrappers are unsupported")
+    if getattr(patcher,"injections",{}) or getattr(patcher,"additional_models",{}):
+        raise ValueError("Injected or additional MODELs are unsupported")
 
 
 def wrap_model(model, checkpoint, command):
@@ -140,3 +145,64 @@ def wrap_model(model, checkpoint, command):
     patched.add_wrapper_with_key(WrappersMP.OUTER_SAMPLE,"illustrious_metal",outer)
     patched.add_wrapper_with_key(WrappersMP.DIFFUSION_MODEL,"illustrious_metal",diffusion)
     return patched
+
+
+class NativeDiffusion(torch.nn.Module):
+    """No torch UNet weights; only the native diffusion wrapper may execute."""
+    dtype = torch.float16
+
+    def forward(self, x, timesteps=None, context=None, y=None, control=None, transformer_options=None, **kwargs):
+        from comfy.patcher_extension import WrapperExecutor, WrappersMP, get_all_wrappers
+        options = transformer_options or {}
+        def missing(*args, **kwargs):
+            raise RuntimeError("Native diffusion wrapper missing")
+        wrappers = get_all_wrappers(WrappersMP.DIFFUSION_MODEL, options)
+        return WrapperExecutor.new_class_executor(missing,self,wrappers).execute(x,timesteps,context,y,control,options,**kwargs)
+
+
+def load_native_checkpoint(checkpoint, command, embedding_directory):
+    from comfy import model_base, model_detection, supported_models, sd, model_patcher
+    from safetensors import safe_open
+    # Use meta tensors for diffusion shape detection, never materialize the
+    # PyTorch U-Net storage even if ComfyUI is started with --disable-mmap.
+    prefix = "model.diffusion_model."
+    weights = {}
+    with safe_open(checkpoint,framework="pt",device="cpu") as f:
+        metadata = f.metadata()
+        for name in f.keys():
+            if name.startswith(prefix):
+                info=f.get_slice(name)
+                if info.get_dtype()!="F16":
+                    raise ValueError("Native loader requires FP16 diffusion weights")
+                weights[name]=torch.empty(info.get_shape(),dtype=torch.float16,device="meta")
+            else:
+                weights[name]=f.get_tensor(name)
+    if model_detection.unet_prefix_from_state_dict(weights)!=prefix:
+        raise ValueError("Native loader requires an original SDXL checkpoint layout")
+    config = model_detection.model_config_from_unet(weights,prefix,metadata=metadata)
+    if (type(config) is not supported_models.SDXL
+            or config.quant_config is not None or config.unet_config.get("in_channels")!=4
+            or config.model_type(weights,prefix)!=model_base.ModelType.EPS
+            or any(v.dtype!=torch.float16 for k,v in weights.items() if k.startswith(prefix))):
+        raise ValueError("Native loader requires an unquantized FP16 SDXL EPS base checkpoint")
+    config.unet_config["disable_unet_model_creation"]=True
+    device=model_management.get_torch_device()
+    config.set_inference_dtype(torch.float16,None,device=device)
+    model=config.get_model(weights,prefix,device=torch.device("cpu"))
+    model.diffusion_model=NativeDiffusion()
+    model.native_checkpoint=str(Path(checkpoint).resolve())
+    class NativePatcher(model_patcher.ModelPatcher):
+        def add_patches(self, patches, strength_patch=1.0, strength_model=1.0):
+            if strength_patch!=0 or strength_model!=1:
+                raise ValueError("Use native LoRA nodes for model strength; standard LoRA Loader supports CLIP strength only")
+            return []
+    patcher=NativePatcher(model,device,torch.device("cpu"))
+    # Keep ordinary ComfyUI memory estimation for activations. No UNet parameter
+    # bytes are counted or moved by the patcher.
+    _,clip,vae,_=sd.load_state_dict_guess_config(weights,output_model=False,embedding_directory=embedding_directory,metadata=metadata)
+    if clip is None or vae is None:
+        raise ValueError("Checkpoint must include CLIP and VAE")
+    del weights
+    if sum(p.numel() for p in model.diffusion_model.parameters())!=0:
+        raise RuntimeError("Native loader unexpectedly instantiated UNet weights")
+    return wrap_model(patcher,checkpoint,command),clip,vae

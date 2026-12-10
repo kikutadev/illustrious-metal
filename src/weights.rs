@@ -111,8 +111,13 @@ impl<'a> WeightStore<'a> {
         f: &'a fs::File,
         mm: &'a [u8],
         options: WeightOptions,
+        include_vae: bool,
     ) -> Result<Self> {
-        let overlays = vae_bf16_overlay(&st)?;
+        let overlays = if include_vae {
+            vae_bf16_overlay(&st)?
+        } else {
+            HashMap::new()
+        };
         Ok(Self {
             g,
             weight_file: if options.direct { Some((f, mm)) } else { None },
@@ -408,7 +413,7 @@ mod tests {
             resident_limit: 4096,
             keep_weights: false,
         };
-        let store = WeightStore::new(g.clone(), st, &f, &bytes, opts)?;
+        let store = WeightStore::new(g.clone(), st, &f, &bytes, opts, true)?;
         let a = store.load("w", &[2, 3])?;
         let b = store.cache("w", Layout::Ohwi, || Ok(g.data(&[1u8; 12])))?;
         assert_ne!(a.contents(), b.contents());

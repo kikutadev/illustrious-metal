@@ -443,6 +443,36 @@ class IllustriousMetalEdit(IllustriousMetalGenerate):
                              init_image=image, mask=mask, denoise=denoise)
 
 
+def _predictor_command(checkpoint,loras):
+    binary,_ = _engine()
+    command=[str(binary),"unet-server",str(checkpoint)]
+    for path,strength,*clip in loras or ():
+        if (clip[0] if clip and clip[0] is not None else strength)!=0:
+            raise ValueError("Apply CLIP LoRA upstream; native strength_clip must be zero")
+        command.extend(["--lora",str(path),"--lora-scale",str(strength),"--lora-clip-scale","0"])
+    return command
+
+
+class IllustriousMetalCheckpoint:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required":{"checkpoint":(_files("checkpoints"),)},
+                "optional":{"loras":("ILLUSTRIOUS_METAL_LORAS",)}}
+    RETURN_TYPES=("MODEL","CLIP","VAE")
+    FUNCTION="load"
+    CATEGORY="Illustrious Metal"
+
+    @classmethod
+    def IS_CHANGED(cls,checkpoint,**kwargs):
+        binary,_ = _engine()
+        return (_signature(binary),_signature(folder_paths.get_full_path_or_raise("checkpoints",checkpoint)))
+
+    def load(self,checkpoint,loras=None):
+        from .native_model import load_native_checkpoint
+        path=folder_paths.get_full_path_or_raise("checkpoints",checkpoint)
+        return load_native_checkpoint(path,_predictor_command(path,loras),folder_paths.get_folder_paths("embeddings"))
+
+
 class IllustriousMetalModel:
     @classmethod
     def INPUT_TYPES(cls):
@@ -459,17 +489,12 @@ class IllustriousMetalModel:
 
     def wrap(self,model,checkpoint,loras=None):
         from .native_model import wrap_model
-        binary,_ = _engine()
         checkpoint = folder_paths.get_full_path_or_raise("checkpoints",checkpoint)
-        command = [str(binary),"unet-server",str(checkpoint)]
-        for path,strength,*clip in loras or ():
-            if (clip[0] if clip and clip[0] is not None else strength)!=0:
-                raise ValueError("Apply CLIP LoRA upstream; native strength_clip must be zero")
-            command.extend(["--lora",str(path),"--lora-scale",str(strength),"--lora-clip-scale","0"])
-        return (wrap_model(model,checkpoint,command),)
+        return (wrap_model(model,checkpoint,_predictor_command(checkpoint,loras)),)
 
 
 NODE_CLASS_MAPPINGS = {
+    "IllustriousMetalCheckpoint": IllustriousMetalCheckpoint,
     "IllustriousMetalModel": IllustriousMetalModel,
     "IllustriousMetalLoRA": IllustriousMetalLoRA,
     "IllustriousMetalGenerate": IllustriousMetalGenerate,
@@ -479,6 +504,7 @@ NODE_CLASS_MAPPINGS = {
     "IllustriousMetalConditionedSample": IllustriousMetalConditionedSample,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "IllustriousMetalCheckpoint": "Illustrious Metal Checkpoint (Experimental)",
     "IllustriousMetalModel": "Illustrious Metal MODEL (Experimental)",
     "IllustriousMetalLoRA": "Illustrious Metal LoRA",
     "IllustriousMetalGenerate": "Illustrious Metal Generate",

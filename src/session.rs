@@ -297,6 +297,13 @@ pub struct Session<'a> {
 }
 impl<'a> Session<'a> {
     pub fn new(checkpoint: &'a Checkpoint, config: SessionConfig) -> Result<Self> {
+        Self::new_scoped(checkpoint, config, true)
+    }
+    pub(crate) fn new_scoped(
+        checkpoint: &'a Checkpoint,
+        config: SessionConfig,
+        include_vae: bool,
+    ) -> Result<Self> {
         let gpu = Rc::new(Gpu::new(config.gpu)?);
         let st = SafeTensors::deserialize(&checkpoint.mapping)?;
         let mut weights = WeightStore::new(
@@ -305,6 +312,7 @@ impl<'a> Session<'a> {
             &checkpoint.file,
             &checkpoint.mapping,
             config.weights.clone(),
+            include_vae,
         )?;
         weights.apply_loras(&config.loras)?;
         Ok(Self {

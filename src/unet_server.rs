@@ -66,7 +66,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         config = config.with_lora_strengths(p, m, 0.)?;
     }
     let ckpt = unsafe { Checkpoint::open(path)? };
-    let session = Session::new(&ckpt, config)?;
+    let session = Session::new_scoped(&ckpt, config, false)?;
     let model = session.model();
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();

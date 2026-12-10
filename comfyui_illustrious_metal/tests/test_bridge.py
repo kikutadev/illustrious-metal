@@ -259,6 +259,20 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(conditioned["7"]["inputs"]["positive"],["2",0])
         self.assertEqual(conditioned["7"]["inputs"]["negative"],["3",0])
         self.assertEqual(conditioned["8"]["inputs"]["samples"],["7",0])
+        native = json.loads((ROOT / "workflows/native-checkpoint-api.json").read_text())
+        native_ui = json.loads((ROOT / "workflows/native-checkpoint.json").read_text())
+        self.assertEqual(native["1"]["class_type"],"IllustriousMetalCheckpoint")
+        self.assertEqual(set(native["1"]["inputs"]),set(self.bridge.IllustriousMetalCheckpoint.INPUT_TYPES()["required"]))
+        self.assertEqual(self.bridge.IllustriousMetalCheckpoint.RETURN_TYPES,("MODEL","CLIP","VAE"))
+        self.assertEqual(native["6"]["inputs"]["model"],["1",0])
+        nodes = {n["id"]:n for n in native_ui["nodes"]}
+        for lid,src,slot,dst,port,kind in native_ui["links"]:
+            self.assertEqual(nodes[src]["outputs"][slot]["type"],kind)
+            self.assertIn(lid,nodes[src]["outputs"][slot]["links"])
+            entry = nodes[dst]["inputs"][port]
+            self.assertEqual(entry["type"],kind)
+            self.assertEqual(entry["link"],lid)
+            self.assertEqual(native[str(dst)]["inputs"][entry["name"]],[str(src),slot])
         dual = json.loads((ROOT / "workflows/generate-loras-api.json").read_text())
         self.assertEqual(dual["1"]["inputs"]["loras"], ["4",0])
         self.assertEqual(dual["4"]["inputs"]["previous"], ["3",0])
