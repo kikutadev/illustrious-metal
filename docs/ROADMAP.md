@@ -11,6 +11,12 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - Build a public gallery of original, visually reviewed generated art with reproducible prompts and settings, not copies of private reference images or model weights. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
+## Next validation pass
+
+- Run a real ComfyUI graph using the installed native nodes, LoRA chain and SaveImage; record actual execution rather than relying on stubs.
+- Extend the gallery with a second original composition emphasizing expressive gaze, deliberate negative space, selective texture and directional light; test an Illustrious-specific adapter and retain comparable settings.
+- Investigate the actual CPU overlay footprint and compare existing matched external-engine results visually; do not claim a quality win from numeric parity alone.
+
 ## Initial integration and real adapter preflight (2026-12-10)
 
 - Experimental ComfyUI generation/LoRA nodes and workflow examples implemented; four Python bridge tests pass with stubs. Real ComfyUI execution is not yet verified.
