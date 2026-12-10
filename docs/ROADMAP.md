@@ -11,6 +11,10 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - All prior gallery images are withdrawn at the owner's request. Keep generation candidates private, independently review each original in the artwork library and obtain owner approval before any future public gallery publication. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
+## Current pass: practical LoRA workflow and artwork research
+
+Allow one native LoRA chain to drive both U-Net and standard CLIP in the native checkpoint loader. Verify independent strengths, multiple adapters, standard sampler options, and zero-strength parity against existing paths. Use the existing prompt-data knowledge and Stock review before selecting any new gallery images; public gallery may resume only with reviewed, publishable artwork. Continue targeted sibling-engine-inspired exact-output optimization; no kernel change without evidence.
+
 ## Native-only checkpoint loading — 2026-12-11
 
 - Added Illustrious Metal Checkpoint, returning standard MODEL/CLIP/VAE. Native diffusion weights are represented only by meta tensor shapes during ComfyUI detection, not by materialized PyTorch tensors. Reject non-FP16, non-SDXL EPS, quantized and non-original checkpoint layouts. CPU checks using WAI v17 and Illustrious XL v2.0 (FP16 VAE variant) both found zero diffusion parameters and 40,000 bytes of remaining model buffers. Normal CLIP/VAE load succeeds.
