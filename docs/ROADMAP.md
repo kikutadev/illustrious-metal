@@ -15,6 +15,33 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 
 Withdraw both unliked images immediately. Next, perform ten evidence-led investigate/change/retest cycles on ComfyUI compatibility and native inference, with real adapter and sampler tests, matched outputs and timings; retain only verified improvements. Study high-scoring owner-rated images and existing prompt-data, compare our Anima and P-Image engines, and register new originals and independent AI reviews in Stock. Publication requires the exact image to have owner Like.
 
+## Predictor residency and iterative exact-output qualification — 2026-12-11
+
+P-Image-OSS Metal residency principle applied to the SDXL predictor: retain bounded prepared weights, reuse two exact contexts, and tune direct reads. Added opt-in `resident_mib` on Illustrious Metal Checkpoint (0 = existing streaming behavior, 0–8192 MiB; nonzero uses two context slots and two read threads). Read FP32 input directly into initialized float storage, preserving wire bits; validate parsed predictor option names rather than scanning raw argv.
+
+Actual M1 Max, WAI v17, synthetic 320×384 latent requests (6 per process, alternating 77/154 context tokens). Each cycle measures the current baseline, candidate and repeated baseline, then updates the selected configuration only when exact and timing criteria are met. 30 processes / 180 predictions; all corresponding response hashes match. Timing is sum of six predictor requests, not complete generation. Peak is sampled Metal allocation, not system memory.
+
+| Cycle | Baseline before / after (s) | Candidate (s) | Peak Metal (GiB) | Selection |
+|---|---:|---:|---:|---|
+| direct-wire-read | 4.626 / 4.055 | 4.060 | 0.440 | retain |
+| two-context-slots | 4.017 / 4.058 | 3.699 | 0.478 | retain |
+| resident-512 | 3.662 / 3.705 | 3.550 | 0.979 | retain |
+| resident-1536 | 3.503 / 3.518 | 3.150 | 1.920 | retain |
+| resident-3072 | 3.109 / 3.121 | 2.568 | 3.375 | retain |
+| resident-6144 | 2.546 / 2.561 | 1.943 | 5.053 | retain |
+| parallel-read2 | 1.938 / 1.929 | 1.821 | 5.053 | retain |
+| parallel-read4 | 1.845 / 1.823 | 1.811 | 5.053 | reject |
+| prefetch128 | 1.823 / 1.818 | 1.820 | 5.053 | reject |
+| prefetch512 | 1.819 / 1.819 | 1.823 | 5.053 | reject |
+
+The direct-wire change was retained for exactness and reduced allocation even though its timing did not beat both adjacent runs. Selection: 6144 MiB requested budget (approximately 4.87 GiB cached prepared weights), two contexts, two read threads. Last selected result 1.821 s vs initial mean 4.341 s; not a controlled full-image speedup. Four read threads and prefetch 128/512 MiB did not meet the acceptance threshold. Reproduce with `scripts/iterate-predictor.py CHECKPOINT PREVIOUS_BINARY OUTPUT_JSON` (previous binary built from bd3986f).
+
+Actual ComfyUI 0.37.0 WAI v17, Fine Anime Screencap Illustrious V3 model 0.5 / CLIP 0, 1024×1280, 24 DPM++ 2M Karras steps, CFG 5, seed 4257: streaming 71.12 s vs resident 69.15 s, all RGB pixels identical. Only one pair, setup/cache state and host load may differ; high-resolution gain is modest and no complete-system memory peak was measured. Keep streaming default. Reproduce with `scripts/check-comfyui.py COMFY CHECKPOINT ADAPTER --mps --native-checkpoint --compare-resident --resident-mib 6144 --native-only` plus resolution, steps, seed and profile.
+
+New adapter: [Fine Anime Screencap Illustrious V3](https://civitai.com/models/345962?modelVersionId=2553688) (25,328 version downloads in Civitai API at retrieval), pinned [mirror](https://huggingface.co/highscoregames12018/lora-collection/tree/9615f54c45f22e2a8bbc0ec51d2aca66298cf2ef), exact upstream SHA256 `98f877ac296f6fbea8ee9d8098d7d2b5f5b4066a47ebec768917d8277490ef86`. 3156 tensors, 1052 targets (788 U-Net, 72 CLIP-L, 192 CLIP-G), rank 8–16; actual full-resolution graph success at model 0.5 / CLIP 0 and model 0.2 / CLIP 0.15 (second 1024×1280, 24-step graph completed in 86.57 s with a different prompt). Add Micro Details v7 source returned HTTP 401; not claimed compatible. New artwork stays private until explicit owner Like.
+
+Reviewed our existing Anima Metal and P-Image Metal outputs with the same prompt, resolution and seed as a WAI output. Differences in face proportions, illustration vs figurine rendering, and composition are model/prompt/precision/sampler effects, not evidence of an implementation defect. Anima progressive high-resolution research supports testing composition before refinement, but its RoPE mechanism is not an SDXL optimization. No public private scores or artworks.
+
 ## Unified LoRA loading, cache reuse, and reviewed gallery — 2026-12-11
 
 - The native checkpoint loader applies the same LoRA chain to native U-Net and standard ComfyUI CLIP, with independent strengths. New two-LoRA KSampler workflow and API graph. Actual ComfyUI 0.37.0, WAI v17, 512×768, six steps, CFG 5, seed 391803: DPM++ 2M/Karras with Detail Tweaker XL 0.5/0.25 produced exactly the same pixels as the preceding split-loader graph. Metal/stock MPS PSNR 24.30 dB, MAE 6.204/255; graph wall times 10.46/10.44 s. Detail Tweaker XL and Fine Anime Screencap Illustrious V2, model strength 0.5 each, CLIP strength 0.25 each (the style adapter contains no CLIP tensors), Euler/Normal: both graphs completed; PSNR 31.717 dB, MAE 2.090/255; wall times 19.07/12.11 s. Times are separate graph runs, not isolated GPU timings. Neither comparison image is a gallery illustration.

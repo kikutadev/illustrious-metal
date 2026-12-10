@@ -30,12 +30,15 @@ impl Request {
     }
 }
 fn read_f32(input: &mut impl Read, count: usize) -> Result<Vec<f32>> {
-    let mut raw = vec![0u8; count * 4];
-    input.read_exact(&mut raw)?;
-    let out = raw
-        .chunks_exact(4)
-        .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
-        .collect::<Vec<_>>();
+    // Read into initialized float storage directly; all IEEE-754 bit patterns
+    // are valid f32 values. Decode the little-endian wire format explicitly.
+    let mut out = vec![0f32; count];
+    let raw = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), count * 4) };
+    input.read_exact(raw)?;
+    #[cfg(target_endian = "big")]
+    for value in &mut out {
+        *value = f32::from_bits(value.to_bits().swap_bytes());
+    }
     ensure!(
         out.iter().all(|v| v.is_finite()),
         "nonfinite predictor input"
@@ -93,20 +96,25 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         .context("unet-server CHECKPOINT [--lora FILE --lora-scale N --lora-clip-scale 0]")?;
     // Fixed streaming kernel policy; only native U-Net LoRA is accepted.
     let opts = Options::parse(&args[1..])?;
-    let mut config = SessionConfig::new(crate::Preset::Stream)?.direct_reads(1, 0)?;
-    let slots: usize = opts.get("--kv-contexts").unwrap_or("1").parse()?;
-    ensure!((1..=2).contains(&slots), "kv-contexts must be 1 or 2");
-    // Reject all ordinary render options rather than silently ignoring them.
     ensure!(
-        args[1..]
-            .iter()
-            .filter(|s| s.starts_with("--"))
-            .all(|s| matches!(
-                s.as_str(),
-                "--lora" | "--lora-scale" | "--lora-clip-scale" | "--kv-contexts"
-            )),
-        "unet-server only supports adapter options and --kv-contexts"
+        opts.only(&[
+            "--kv-contexts",
+            "--resident-mib",
+            "--weight-read-threads",
+            "--weight-prefetch-mib"
+        ]),
+        "unsupported unet-server option"
     );
+    let slots = opts.num("--kv-contexts", 1)?;
+    ensure!((1..=2).contains(&slots), "kv-contexts must be 1 or 2");
+    let resident = opts.num("--resident-mib", 0)?;
+    ensure!(resident <= 8192, "predictor resident-mib must be 0..8192");
+    let mut config = SessionConfig::new(crate::Preset::Stream)?.direct_reads(
+        opts.num("--weight-read-threads", 1)?,
+        opts.num("--weight-prefetch-mib", 0)?,
+    )?;
+    config.weights.resident_limit = resident as u64 * 1048576;
+    config.weights.resident = resident > 0;
     for (p, m, c) in opts.loras {
         let m = m.unwrap_or(1.);
         ensure!(
@@ -182,8 +190,8 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     }
     model.g.flush()?;
     eprintln!(
-        "predictor context hits={context_hits} misses={context_misses} sampled_metal_peak_bytes={}",
-        model.g.peak_bytes()
+        "predictor context hits={context_hits} misses={context_misses} sampled_metal_peak_bytes={} resident_bytes={} weight_metrics={}",
+        model.g.peak_bytes(), model.weights.cached_bytes(), model.weights.metrics()
     );
     Ok(())
 }
@@ -225,5 +233,18 @@ mod tests {
         assert!(r.validate().is_err());
         assert!(read_f32(&mut &f32::NAN.to_le_bytes()[..], 1).is_err());
         assert!(read_f32(&mut &[0u8; 3][..], 1).is_err());
+        let values = [0f32, -0., 1.25, -73.5];
+        let wire = values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            read_f32(&mut wire.as_slice(), values.len())
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            values.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
     }
 }

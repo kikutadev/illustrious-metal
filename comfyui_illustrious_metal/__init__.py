@@ -443,9 +443,13 @@ class IllustriousMetalEdit(IllustriousMetalGenerate):
                              init_image=image, mask=mask, denoise=denoise)
 
 
-def _predictor_command(checkpoint,loras,apply_clip=False):
+def _predictor_command(checkpoint,loras,apply_clip=False,resident_mib=0):
     binary,_ = _engine()
+    if not isinstance(resident_mib,int) or not 0<=resident_mib<=8192:
+        raise ValueError("resident_mib must be an integer in 0..8192")
     command=[str(binary),"unet-server",str(checkpoint)]
+    if resident_mib:
+        command.extend(["--resident-mib",str(resident_mib),"--kv-contexts","2","--weight-read-threads","2"])
     for path,strength,*clip in loras or ():
         if not apply_clip and (clip[0] if clip and clip[0] is not None else strength)!=0:
             raise ValueError("Apply CLIP LoRA upstream; native strength_clip must be zero")
@@ -457,7 +461,8 @@ class IllustriousMetalCheckpoint:
     @classmethod
     def INPUT_TYPES(cls):
         return {"required":{"checkpoint":(_files("checkpoints"),)},
-                "optional":{"loras":("ILLUSTRIOUS_METAL_LORAS",)}}
+                "optional":{"loras":("ILLUSTRIOUS_METAL_LORAS",),
+                            "resident_mib":("INT",{"default":0,"min":0,"max":8192,"step":512})}}
     RETURN_TYPES=("MODEL","CLIP","VAE")
     FUNCTION="load"
     CATEGORY="Illustrious Metal"
@@ -467,10 +472,10 @@ class IllustriousMetalCheckpoint:
         binary,_ = _engine()
         return (_signature(binary),_signature(folder_paths.get_full_path_or_raise("checkpoints",checkpoint)))
 
-    def load(self,checkpoint,loras=None):
+    def load(self,checkpoint,loras=None,resident_mib=0):
         from .native_model import load_native_checkpoint
         path=folder_paths.get_full_path_or_raise("checkpoints",checkpoint)
-        return load_native_checkpoint(path,_predictor_command(path,loras,apply_clip=True),folder_paths.get_folder_paths("embeddings"),loras)
+        return load_native_checkpoint(path,_predictor_command(path,loras,apply_clip=True,resident_mib=resident_mib),folder_paths.get_folder_paths("embeddings"),loras)
 
 
 class IllustriousMetalModel:

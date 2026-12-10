@@ -27,6 +27,11 @@ def main():
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument("--sampler", default="dpmpp_2m")
     parser.add_argument("--scheduler", default="karras")
+    parser.add_argument("--resident-mib", type=int, default=0)
+    parser.add_argument("--compare-resident", action="store_true", help="Compare streaming and resident native checkpoint with identical inputs")
+    parser.add_argument("--native-only", action="store_true", help="Skip the additional MPS reference graph")
+    parser.add_argument("--seed", type=int, default=391803)
+    parser.add_argument("--cfg", type=float, default=5)
     parser.add_argument("--mps", action="store_true", help="Also render an ordinary ComfyUI KSampler graph (seed matched, not noise matched)")
     parser.add_argument("--edit", action="store_true", help="Test a masked edit and verify exact outside-mask pixels")
     parser.add_argument("--shared", action="store_true", help="Use shared standard NOISE/SIGMAS/LATENT and compare native and MPS samplers")
@@ -39,6 +44,12 @@ def main():
     parser.add_argument("--refine-width", type=int, default=640)
     parser.add_argument("--refine-height", type=int, default=640)
     args = parser.parse_args()
+    if args.resident_mib and not args.native_checkpoint:
+        parser.error("--resident-mib requires --native-checkpoint")
+    if args.native_only and (not args.mps or args.shared):
+        parser.error("--native-only requires --mps without --shared")
+    if args.compare_resident and (not args.native_checkpoint or not args.resident_mib):
+        parser.error("--compare-resident requires --native-checkpoint and nonzero --resident-mib")
     if args.native_checkpoint:
         args.native_model=True
     if args.native_model and (not args.mps or args.shared or args.edit or args.refine or args.batch_count > 1):
@@ -82,7 +93,7 @@ def main():
                 assert "IllustriousMetalGenerate" in info and "IllustriousMetalLoRA" in info
                 graph = json.loads((ROOT/"comfyui_illustrious_metal/workflows/generate-api.json").read_text())
                 profile = json.loads(args.profile.read_text())
-                graph["1"]["inputs"].update(checkpoint=checkpoint.name,width=args.width,height=args.height,steps=args.steps,seed=391803,cfg=5,positive=profile["prompt"],negative=profile["negative_prompt"])
+                graph["1"]["inputs"].update(checkpoint=checkpoint.name,width=args.width,height=args.height,steps=args.steps,seed=args.seed,cfg=args.cfg,positive=profile["prompt"],negative=profile["negative_prompt"])
                 for i, adapter in enumerate(adapters, 3):
                     inputs = {"lora_name":adapter.name,"strength":args.strength_model,"strength_clip":args.strength_clip}
                     if i > 3: inputs["previous"] = [str(i-1),0]
@@ -124,14 +135,14 @@ def main():
                     inputs.update(latent_image=["100",0],noise=["101",0],sigmas=["103",0])
                     graph.update({
                         "100":{"class_type":"EmptyLatentImage","inputs":{"width":args.width,"height":args.height,"batch_size":1}},
-                        "101":{"class_type":"RandomNoise","inputs":{"noise_seed":391803}},
+                        "101":{"class_type":"RandomNoise","inputs":{"noise_seed":args.seed}},
                         "102":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":checkpoint.name}},
                         "103":{"class_type":"BasicScheduler","inputs":{"model":["102",0],"scheduler":"karras","steps":args.steps,"denoise":1.0}},
                         "104":{"class_type":"VAEDecode","inputs":{"samples":["1",2],"vae":["102",2]}},
                         "105":{"class_type":"SaveImage","inputs":{"images":["104",0],"filename_prefix":"native-latent-standard-vae"}},
                         "106":{"class_type":"KSamplerSelect","inputs":{"sampler_name":"dpmpp_2m"}},
                         "107":{"class_type":"SamplerCustomAdvanced","inputs":{"noise":["101",0],"guider":["108",0],"sampler":["106",0],"sigmas":["103",0],"latent_image":["100",0]}},
-                        "108":{"class_type":"CFGGuider","inputs":{"model":["102",0],"positive":["109",0],"negative":["110",0],"cfg":5}},
+                        "108":{"class_type":"CFGGuider","inputs":{"model":["102",0],"positive":["109",0],"negative":["110",0],"cfg":args.cfg}},
                         "109":{"class_type":"CLIPTextEncode","inputs":{"text":profile["prompt"],"clip":["102",1]}},
                         "110":{"class_type":"CLIPTextEncode","inputs":{"text":profile["negative_prompt"],"clip":["102",1]}},
                         "111":{"class_type":"VAEDecode","inputs":{"samples":["107",0],"vae":["102",2]}},
@@ -164,7 +175,7 @@ def main():
                     inputs.update(latent_image=["100",0],noise=["101",0],sigmas=["103",0])
                     graph.update({
                         "100":{"class_type":"EmptyLatentImage","inputs":{"width":args.width,"height":args.height,"batch_size":args.batch_count}},
-                        "101":{"class_type":"RandomNoise","inputs":{"noise_seed":391803}},
+                        "101":{"class_type":"RandomNoise","inputs":{"noise_seed":args.seed}},
                         "103":{"class_type":"KarrasScheduler","inputs":{"steps":args.steps,"sigma_max":14.614642,"sigma_min":0.0291675,"rho":7}}
                     })
                 if args.refine:
@@ -177,7 +188,7 @@ def main():
                     inputs.update(latent_image=["100",0],noise=["101",0],sigmas=["103",0])
                     graph.update({
                         "100":{"class_type":"EmptyLatentImage","inputs":{"width":args.width,"height":args.height,"batch_size":1}},
-                        "101":{"class_type":"RandomNoise","inputs":{"noise_seed":391803}},
+                        "101":{"class_type":"RandomNoise","inputs":{"noise_seed":args.seed}},
                         "103":{"class_type":"KarrasScheduler","inputs":{"steps":args.steps,"sigma_max":14.614642,"sigma_min":0.0291675,"rho":7}},
                         "200":{"class_type":"LatentUpscale","inputs":{"samples":["1",2],"upscale_method":"bislerp","width":args.refine_width,"height":args.refine_height,"crop":"disabled"}},
                         "201":{"class_type":"SplitSigmas","inputs":{"sigmas":["103",0],"step":args.steps//2}},
@@ -196,11 +207,11 @@ def main():
                         "103":{"class_type":"CLIPTextEncode","inputs":{"clip":["102",1],"text":profile["prompt"]}},
                         "104":{"class_type":"CLIPTextEncode","inputs":{"clip":["102",1],"text":profile["negative_prompt"]}},
                         "105":{"class_type":"EmptyLatentImage","inputs":{"width":args.width,"height":args.height,"batch_size":1}},
-                        "106":{"class_type":"KSampler","inputs":{"model":["101",0],"positive":["103",0],"negative":["104",0],"latent_image":["105",0],"seed":391803,"steps":args.steps,"cfg":5,"sampler_name":args.sampler,"scheduler":args.scheduler,"denoise":1}},
+                        "106":{"class_type":"KSampler","inputs":{"model":["101",0],"positive":["103",0],"negative":["104",0],"latent_image":["105",0],"seed":args.seed,"steps":args.steps,"cfg":args.cfg,"sampler_name":args.sampler,"scheduler":args.scheduler,"denoise":1}},
                         "107":{"class_type":"VAEDecode","inputs":{"samples":["106",0],"vae":["100",2]}}
                     })
                     if args.native_checkpoint:
-                        graph["100"]={"class_type":"IllustriousMetalCheckpoint","inputs":{"checkpoint":checkpoint.name,"loras":[str(len(adapters)+2),0]}}
+                        graph["100"]={"class_type":"IllustriousMetalCheckpoint","inputs":{"checkpoint":checkpoint.name,"loras":[str(len(adapters)+2),0],"resident_mib":0 if args.compare_resident else args.resident_mib}}
                         del graph["101"]
                         del graph["102"]
                         graph["106"]["inputs"]["model"]=["100",0]
@@ -213,6 +224,14 @@ def main():
                     if not args.native_checkpoint and len(adapters)!=1:
                         raise ValueError("Native MODEL wrapper test requires one adapter")
                 native = submit(graph, "native")
+                if args.compare_resident:
+                    graph["100"]["inputs"]["resident_mib"]=args.resident_mib
+                    graph["2"]["inputs"]["filename_prefix"]="resident-comfy"
+                    resident=submit(graph,"resident")
+                    from PIL import Image, ImageChops
+                    with Image.open(native) as a, Image.open(resident) as b:
+                        assert ImageChops.difference(a.convert("RGB"),b.convert("RGB")).getbbox() is None
+                    print("Streaming and resident native RGB pixels exactly match",flush=True)
                 if args.refine:
                     from PIL import Image
                     history=json.loads((output/"native-history.json").read_text())
@@ -236,7 +255,7 @@ def main():
                     mask[args.height//4:args.height*3//4,args.width//4:args.width*3//4]=255
                     Image.fromarray(mask).save(input_dir/"mask.png")
                     edit = {
-                        "1":{"class_type":"IllustriousMetalEdit","inputs":{"checkpoint":checkpoint.name,"positive":profile["prompt"],"negative":profile["negative_prompt"],"image":["3",0],"mask":["4",0],"denoise":0.5,"seed":391803,"steps":args.steps,"cfg":5,"sampler":"dpmpp_2m","scheduler":"karras"}},
+                        "1":{"class_type":"IllustriousMetalEdit","inputs":{"checkpoint":checkpoint.name,"positive":profile["prompt"],"negative":profile["negative_prompt"],"image":["3",0],"mask":["4",0],"denoise":0.5,"seed":args.seed,"steps":args.steps,"cfg":args.cfg,"sampler":"dpmpp_2m","scheduler":"karras"}},
                         "2":{"class_type":"SaveImage","inputs":{"images":["1",0],"filename_prefix":"masked-edit"}},
                         "3":{"class_type":"LoadImage","inputs":{"image":"source.png"}},
                         "4":{"class_type":"LoadImageMask","inputs":{"image":"mask.png","channel":"red"}}
@@ -247,14 +266,14 @@ def main():
                     assert np.array_equal(before[mask==0],after[mask==0]),"Outside-mask pixels changed"
                     assert not np.array_equal(before[mask!=0],after[mask!=0]),"No inside-mask change"
                     print("Mask outside pixels exact; inside changed",flush=True)
-                if args.mps and not args.shared:
+                if args.mps and not args.shared and not args.native_only:
                     standard = {
                         "1":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":checkpoint.name}},
                         "2":{"class_type":"SaveImage","inputs":{"images":["8",0],"filename_prefix":"standard-comfy"}},
                         "4":{"class_type":"CLIPTextEncode","inputs":{"text":profile["prompt"],"clip":["1",1]}},
                         "5":{"class_type":"CLIPTextEncode","inputs":{"text":profile["negative_prompt"],"clip":["1",1]}},
                         "6":{"class_type":"EmptyLatentImage","inputs":{"width":args.width,"height":args.height,"batch_size":1}},
-                        "7":{"class_type":"KSampler","inputs":{"model":["1",0],"positive":["4",0],"negative":["5",0],"latent_image":["6",0],"seed":391803,"steps":args.steps,"cfg":5,"sampler_name":args.sampler,"scheduler":args.scheduler,"denoise":1}},
+                        "7":{"class_type":"KSampler","inputs":{"model":["1",0],"positive":["4",0],"negative":["5",0],"latent_image":["6",0],"seed":args.seed,"steps":args.steps,"cfg":args.cfg,"sampler_name":args.sampler,"scheduler":args.scheduler,"denoise":1}},
                         "8":{"class_type":"VAEDecode","inputs":{"samples":["7",0],"vae":["1",2]}}
                     }
                     model, clip = ["1",0], ["1",1]

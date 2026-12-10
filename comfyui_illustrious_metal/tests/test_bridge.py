@@ -52,6 +52,16 @@ class BridgeTests(unittest.TestCase):
         cmd = self.bridge._command("/bin/engine","tok","model","profile","out",256,256,42,2,5,"euler","normal",second)
         self.assertEqual(cmd[-12:], ["--lora","/loras/a.safetensors","--lora-scale","0.5","--lora-clip-scale","0.0","--lora","/loras/b.safetensors","--lora-scale","0.0","--lora-clip-scale","-0.25"])
 
+    def test_predictor_resident_memory_budget(self):
+        with patch.object(self.bridge, "_engine", return_value=(Path("/bin/engine"),Path("/tokenizer"))):
+            self.assertEqual(self.bridge._predictor_command("model",None),["/bin/engine","unet-server","model"])
+            cmd=self.bridge._predictor_command("model",(("adapter",.5,0),),resident_mib=6144)
+            self.assertEqual(cmd[3:9],["--resident-mib","6144","--kv-contexts","2","--weight-read-threads","2"])
+            self.assertEqual(cmd[-6:],["--lora","adapter","--lora-scale","0.5","--lora-clip-scale","0"])
+            for budget in [-1,8193,1.5]:
+                with self.assertRaises(ValueError):
+                    self.bridge._predictor_command("model",None,resident_mib=budget)
+
     def test_image_contract_and_command(self):
         calls = []
         def fake_run(cmd, log, steps):

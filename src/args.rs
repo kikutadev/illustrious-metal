@@ -200,6 +200,11 @@ impl Options {
         }
         Ok(out)
     }
+    pub(crate) fn only(&self, allowed: &[&str]) -> bool {
+        self.entries
+            .keys()
+            .all(|key| allowed.contains(&key.as_str()))
+    }
     pub(crate) fn has(&self, key: &str) -> bool {
         self.entries.contains_key(key)
     }
