@@ -348,7 +348,15 @@ pub(crate) fn fold_adapters(
         let ad = SafeTensors::deserialize(&map)?;
         let jobs = adapter_jobs(st, &ad, *strength)?;
         let count = jobs.len();
+        let mut inactive = 0;
         for (key, w, dn, up, o, i, r, s) in jobs {
+            // SDXL uses CLIP-L's penultimate hidden state (text.rs: layers 0..11).
+            // Some checkpoints, including WAI v17, store NaNs in the unused final layer.
+            // Keep those weights untouched; never suppress errors in active layers.
+            if key.starts_with("conditioner.embedders.0.transformer.text_model.encoder.layers.11.") {
+                inactive += 1;
+                continue;
+            }
             if s == 0.0 {
                 continue;
             }
@@ -373,7 +381,7 @@ pub(crate) fn fold_adapters(
             overlay.entry(key).or_insert_with(|| full.data().to_vec())[range]
                 .copy_from_slice(&merged);
         }
-        reports.push(json!({"path": path, "scale": strength, "targets": count}));
+        reports.push(json!({"path": path, "scale": strength, "targets": count, "inactive_clip_l_targets": inactive}));
     }
     Ok((overlay, json!(reports)))
 }
@@ -597,6 +605,31 @@ mod tests {
         assert_eq!(fs::read(&paths[1])?, adapter);
         assert!(unsafe { merge_lora(&paths[0], &paths[1], &paths[2], 0.5) }.is_err());
         assert!(!d.0.join("merged.safetensors.partial").exists());
+        Ok(())
+    }
+    #[test]
+    fn inactive_clip_l_final_layer_is_not_folded() -> Result<()> {
+        use safetensors::tensor::serialize;
+        let key = "conditioner.embedders.0.transformer.text_model.encoder.layers.11.mlp.fc1.weight";
+        let w = [0x00, 0x7e];
+        let base = serialize([(key, TensorView::new(Dtype::F16, vec![1, 1], &w)?)], None)?;
+        let val = 1.0f32.to_le_bytes();
+        let adapter = serialize([
+            ("lora_te1_text_model_encoder_layers_11_mlp_fc1.lora_down.weight", TensorView::new(Dtype::F32, vec![1, 1], &val)?),
+            ("lora_te1_text_model_encoder_layers_11_mlp_fc1.lora_up.weight", TensorView::new(Dtype::F32, vec![1, 1], &val)?),
+        ], None)?;
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+        }
+        let file = Temp(std::env::temp_dir().join(format!("illustrious-inactive-clip-{}-{}.safetensors", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos())));
+        fs::write(&file.0, adapter)?;
+        let st = SafeTensors::deserialize(&base)?;
+        let g = Gpu::new(crate::gpu::GpuConfig::default())?;
+        let (overlay, report) = fold_adapters(&g, &st, &[(file.0.to_string_lossy().into_owned(), 1.0)])?;
+        assert!(overlay.is_empty());
+        assert_eq!(report[0]["targets"], 1);
+        assert_eq!(report[0]["inactive_clip_l_targets"], 1);
         Ok(())
     }
     #[test]

@@ -8,6 +8,10 @@ WAI v17 FP16, M1 Max 32 GiB, 1024×1280, DPM++ 2M Karras, 12 steps, CFG 6, seed 
 
 Visual review: coherent overall silhouette, expressive eyes, strong line art and a restrained teal/cream palette. Hair color drifted from navy, the requested jacket is not clear, and the elaborate circular ornament competes with the face. The book-hand contact and fine details merit improvement. This is an initial research baseline, not a curated best-image selection.
 
-## Detail Tweaker XL — open compatibility issue
+## Detail Tweaker XL — strength 0.5
 
-The actual rank-16 adapter passes structural preflight against WAI v17 (986 targets, 2958 tensors), but rendering at strength 0.5 stopped before diffusion with `nonfinite merged weight`. No generated LoRA image is available yet. See the [roadmap](../docs/ROADMAP.md#initial-integration-and-real-adapter-preflight-2026-12-10) for source and SHA256. Do not treat preflight as supported generation. No weights or private references are distributed here.
+![Same portrait using Detail Tweaker XL](portrait-detail-xl-05.png)
+
+Same prompt, seed, resolution and sampling settings. The rank-16 adapter maps 986 targets; 980 are active and six unused CLIP-L final-layer targets are intentionally skipped. An initial render failed because the unused layer contains NaNs in WAI v17. The corrected native render completed in 65.009 s, with sampled Metal peak 3,132,686,336 B and process lifetime peak physical footprint 9,194,187,624 B (includes the CPU-side weight overlay). Reducing overlay memory and preparation latency is an outstanding engineering goal.
+
+Visual review: the adapter changes hair contours, eye expression, book placement, and clothing folds. The hand/book contact looks more coherent in this example, but the overall illustration remains flat and the desired jacket/color details are incomplete. One seed cannot establish improved quality. See the [roadmap](../docs/ROADMAP.md#initial-integration-and-real-adapter-preflight-2026-12-10) for source and SHA256. No weights or private references are distributed here.
