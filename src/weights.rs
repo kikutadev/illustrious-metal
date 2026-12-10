@@ -41,6 +41,32 @@ fn check_fp16<'a>(t: TensorView<'a>, name: &str) -> Result<TensorView<'a>> {
     );
     Ok(t)
 }
+// The VAE kernels use half operands. Convert only BF16 VAE tensors to
+// FP16 once per checkpoint; do not change the original checkpoint.
+fn vae_bf16_overlay(st: &SafeTensors<'_>) -> Result<HashMap<String, Vec<u8>>> {
+    let mut result = HashMap::new();
+    for name in st.names() {
+        if !name.starts_with("first_stage_model.") {
+            continue;
+        }
+        let t = st.tensor(name)?;
+        if t.dtype() != Dtype::BF16 {
+            continue;
+        }
+        let mut data = Vec::with_capacity(t.data().len());
+        for raw in t.data().chunks_exact(2) {
+            let value = half::bf16::from_bits(u16::from_le_bytes([raw[0], raw[1]])).to_f32();
+            let converted = half::f16::from_f32(value);
+            ensure!(
+                value.is_finite() && converted.is_finite(),
+                "BF16 VAE tensor {name} is outside finite FP16 range"
+            );
+            data.extend_from_slice(&converted.to_bits().to_le_bytes());
+        }
+        result.insert(name.to_owned(), data);
+    }
+    Ok(result)
+}
 fn check_shape(t: &TensorView<'_>, shape: &[usize], name: &str) -> Result<()> {
     ensure!(
         t.shape() == shape,
@@ -85,6 +111,7 @@ impl<'a> WeightStore<'a> {
         mm: &'a [u8],
         options: WeightOptions,
     ) -> Result<Self> {
+        let overlays = vae_bf16_overlay(&st)?;
         Ok(Self {
             g,
             weight_file: if options.direct { Some((f, mm)) } else { None },
@@ -103,7 +130,7 @@ impl<'a> WeightStore<'a> {
             weight_copy_seconds: Cell::new(0.),
             weight_copy_bytes: Cell::new(0),
             st,
-            overlays: HashMap::new(),
+            overlays,
             lora_report: serde_json::json!([]),
             cached_bytes: Cell::new(0),
             weights: RefCell::new(HashMap::new()),
@@ -112,7 +139,7 @@ impl<'a> WeightStore<'a> {
     }
     pub(crate) fn apply_loras(&mut self, specs: &[(String, f32)]) -> Result<()> {
         let (overlay, report) = crate::lora::fold_adapters(&self.g, &self.st, specs)?;
-        self.overlays = overlay;
+        self.overlays.extend(overlay);
         self.lora_report = report;
         Ok(())
     }
@@ -208,11 +235,11 @@ impl<'a> WeightStore<'a> {
         Ok(b)
     }
     pub(crate) fn fp16(&self, name: &str) -> Result<TensorView<'_>> {
-        let t = check_fp16(self.st.tensor(name).with_context(|| name.to_owned())?, name)?;
+        let t = self.st.tensor(name).with_context(|| name.to_owned())?;
         if let Some(data) = self.overlays.get(name) {
-            Ok(TensorView::new(Dtype::F16, t.shape().to_vec(), data)?)
+            check_fp16(TensorView::new(Dtype::F16, t.shape().to_vec(), data)?, name)
         } else {
-            Ok(t)
+            check_fp16(t, name)
         }
     }
     pub(crate) fn exact(&self, name: &str, shape: &[usize]) -> Result<TensorView<'_>> {
@@ -304,6 +331,38 @@ impl<'a> WeightStore<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bf16_vae_conversion_is_scoped_and_checked() -> Result<()> {
+        use safetensors::tensor::serialize;
+        let raw = half::bf16::from_f32(1.25).to_bits().to_le_bytes();
+        let bytes = serialize(
+            [
+                (
+                    "first_stage_model.weight",
+                    TensorView::new(Dtype::BF16, vec![1], &raw)?,
+                ),
+                ("other.weight", TensorView::new(Dtype::BF16, vec![1], &raw)?),
+            ],
+            None,
+        )?;
+        let st = SafeTensors::deserialize(&bytes)?;
+        let overlay = vae_bf16_overlay(&st)?;
+        assert_eq!(overlay.len(), 1);
+        assert_eq!(
+            overlay["first_stage_model.weight"],
+            half::f16::from_f32(1.25).to_bits().to_le_bytes()
+        );
+        let overflow = half::bf16::from_f32(1e20).to_bits().to_le_bytes();
+        let bad = serialize(
+            [(
+                "first_stage_model.weight",
+                TensorView::new(Dtype::BF16, vec![1], &overflow)?,
+            )],
+            None,
+        )?;
+        assert!(vae_bf16_overlay(&SafeTensors::deserialize(&bad)?).is_err());
+        Ok(())
+    }
     #[test]
     fn resident_cache_distinguishes_layouts_and_validates_hits() -> Result<()> {
         use crate::gpu::GpuConfig;
