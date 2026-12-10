@@ -11,9 +11,9 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - Publish original artwork only after the owner has explicitly marked that exact image Like in Stock. AI scores, technical success and absence of a rejection are not approval. Keep all other candidates local. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
-## Current pass: standard ComfyUI workflows and broader results
+## Current pass: sampler interoperability, conditioning reuse and quality
 
-Prioritize distinct user-facing improvements rather than counting parameter sweeps as separate achievements. Investigate standard LoRA Loader integration without a duplicate PyTorch UNet, safe clone/patch semantics, normal image-to-image and masked KSampler graphs, additional sampler and conditioning paths, and full-resolution performance. Validate real adapters and existing sibling-engine techniques, register independently reviewed original artwork in the local artwork library, and publish only exact owner-liked originals. Record failed hypotheses as such; never claim compatibility from structural inspection alone.
+Qualify standard advanced/custom samplers, independent MODEL-only LoRA branches, batched and tiled-decode workflows, and alternate official SDXL checkpoint loading. Reduce repeated native conditioning work with exact comparisons and measure full workflow costs. Use current Stock feedback and prompt-data to choose original compositions, test additional popular adapters, and retain only owner-liked artwork in the public gallery. Distinguish actual renders, structural checks and untested hypotheses.
 
 ## Standard LoRA Loader, editing graphs, and direct overlay writes — 2026-12-11
 
