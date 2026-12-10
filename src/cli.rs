@@ -39,6 +39,9 @@ pub(super) fn run() -> Result<()> {
     }
     let command = a.get(1).context("missing command; see --help")?;
 
+    if command == "unet-server" {
+        return crate::unet_server::run(&a[2..]);
+    }
     if command == "microbench" {
         return crate::microbench::run(&a);
     }

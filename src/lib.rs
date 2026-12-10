@@ -26,6 +26,7 @@ mod state;
 mod text;
 mod transformer;
 mod unet;
+mod unet_server;
 mod util;
 mod vae;
 mod weight_io;

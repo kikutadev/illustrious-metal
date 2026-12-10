@@ -42,6 +42,7 @@ def main():
     parser.add_argument("--cfg", type=float, default=4.5)
     parser.add_argument("--seed", type=int, default=931277)
     parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--screen", action="store_true", help="Ten isolated latent-only candidates with an adjacent baseline on both sides")
     parser.add_argument("--engine", default="target/release/illustrious-metal")
     parser.add_argument("--tokenizer", default="assets/clip-tokenizer")
     args = parser.parse_args()
@@ -61,6 +62,21 @@ def main():
                    "--attn-jmajor", "--cross-exact",
                    "--weight-read-threads", "4", "--weight-prefetch-mib", "256"]),
     ]
+    if args.screen:
+        base.append("--latent-only")
+        candidates = [
+            ("ffn-tile3", ["--ffn-tile","3"]),
+            ("ffn-down5", ["--ffn-down-tile","5"]),
+            ("jmajor", ["--attn-jmajor"]),
+            ("cross96", ["--cross-exact"]),
+            ("prefetch256", ["--weight-prefetch-mib","256"]),
+            ("read4", ["--weight-read-threads","4"]),
+            ("attn-k64", ["--attn-k","64"]),
+            ("arena256", ["--arena-mib","256"]),
+            ("gpu-sampler", ["--gpu-sampler"]),
+            ("wg-tile4", ["--wg-tile","4"]),
+        ]
+        cases = [item for candidate in candidates for item in [("stream",[]),candidate]] + [("stream",[])]
     result = {"checkpoint_sha256": sha256(args.checkpoint),
               "engine_sha256": sha256(Path(args.engine)),
               "profile": json.loads(args.profile.read_text()),
@@ -71,8 +87,8 @@ def main():
         root = Path(temp)
         reference = None
         for i in range(args.repeats):
-            for name, extra in cases if i % 2 == 0 else reversed(cases):
-                prefix = root / f"{i}-{name}"
+            for j, (name, extra) in enumerate(cases if i % 2 == 0 else reversed(cases)):
+                prefix = root / f"{i}-{j}-{name}"
                 command = [args.engine, "render", str(args.checkpoint),
                            str(args.profile), str(args.width), str(args.height),
                            str(prefix)] + base + extra
@@ -85,7 +101,7 @@ def main():
                     raise RuntimeError("incomplete render")
                 latent_path = root / (prefix.name + "-latent.f32")
                 latent = floats(latent_path)
-                png_hash = sha256(prefix.with_suffix(".png"))
+                png_hash = None if args.screen else sha256(prefix.with_suffix(".png"))
                 latent_hash = sha256(latent_path)
                 if reference is None:
                     reference = (latent, png_hash, latent_hash)
@@ -95,7 +111,7 @@ def main():
                 row = {"repeat": i, "case": name, "extra": extra,
                        "wall_seconds": elapsed, "metrics": metrics,
                        "png_sha256": png_hash, "latent_sha256": latent_hash,
-                       "png_exact": png_hash == reference[1],
+                       "png_exact": None if args.screen else png_hash == reference[1],
                        "latent_exact": latent_hash == reference[2],
                        "latent_mae": sum(errors)/len(errors),
                        "latent_max": max(errors)}

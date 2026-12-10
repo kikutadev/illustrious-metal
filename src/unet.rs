@@ -153,7 +153,25 @@ impl Model<'_> {
         t: f32,
         stop: usize,
     ) -> Result<Tensor> {
-        self.unet_impl(x, context, pooled, t, stop)
+        self.unet_impl(x, context, pooled, t, stop, None)
+    }
+    // Normalized input, context and fully embedded ADM from an external sampler.
+    pub(crate) fn unet_adm(
+        &self,
+        x: Tensor,
+        context: &[f32],
+        adm: &[f32],
+        t: f32,
+        batch: usize,
+    ) -> Result<Tensor> {
+        ensure!(
+            (1..=2).contains(&batch) && self.state.batch.get() == 1,
+            "external UNet batch"
+        );
+        self.state.batch.set(batch);
+        let result = self.unet_impl(x, context, &[], t, 0, Some(adm));
+        self.state.batch.set(1);
+        result
     }
     pub fn unet_pair(
         &self,
@@ -192,7 +210,7 @@ impl Model<'_> {
         let ctx = [pos, neg].concat();
         let pool = [pp, np].concat();
         self.state.batch.set(2);
-        let result = self.unet_impl(joined, &ctx, &pool, t, stop);
+        let result = self.unet_impl(joined, &ctx, &pool, t, stop, None);
         self.state.batch.set(1);
         result
     }
@@ -203,12 +221,13 @@ impl Model<'_> {
         pooled: &[f32],
         t: f32,
         stop: usize,
+        adm_override: Option<&[f32]>,
     ) -> Result<Tensor> {
         let batch = self.state.batch.get();
         let p = "model.diffusion_model";
         ensure!(
             context.len() % (2048 * batch) == 0
-                && pooled.len() == 1280 * batch
+                && adm_override.map_or(pooled.len() == 1280 * batch, |a| a.len() == 2816 * batch)
                 && x.h % (4 * batch) == 0
                 && x.w % 4 == 0,
             "SDXL inputs"
@@ -223,17 +242,21 @@ impl Model<'_> {
         }
         let ctx = self.from_vec(context, batch, context.len() / (2048 * batch), 2048)?;
         let mut adm = Vec::with_capacity(batch * 2816);
-        for branch in 0..batch {
-            adm.extend_from_slice(&pooled[branch * 1280..(branch + 1) * 1280]);
-            for a in self.state.conditioning_size.get().unwrap_or([
-                x.h / batch * 8,
-                x.w * 8,
-                0,
-                0,
-                x.h / batch * 8,
-                x.w * 8,
-            ]) {
-                adm.extend(sinusoidal(a as f32, 256));
+        if let Some(a) = adm_override {
+            adm.extend_from_slice(a);
+        } else {
+            for branch in 0..batch {
+                adm.extend_from_slice(&pooled[branch * 1280..(branch + 1) * 1280]);
+                for a in self.state.conditioning_size.get().unwrap_or([
+                    x.h / batch * 8,
+                    x.w * 8,
+                    0,
+                    0,
+                    x.h / batch * 8,
+                    x.w * 8,
+                ]) {
+                    adm.extend(sinusoidal(a as f32, 256));
+                }
             }
         }
         let te = self.from_vec(&sinusoidal(t, 320).repeat(batch), batch, 1, 320)?;

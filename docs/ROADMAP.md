@@ -11,9 +11,26 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - All prior gallery images are withdrawn at the owner's request. Keep generation candidates private, independently review each original in the artwork library and obtain owner approval before any future public gallery publication. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
-## Current pass: standard sampler integration and exact-output tuning
+## Experimental standard KSampler and exact-output tuning — 2026-12-11
 
-Evaluate a standard ComfyUI MODEL/KSampler bridge with a reusable native denoiser. Fail closed on unsupported model patches/conditioning; measure the actual native path against stock with matching tensors. Independently screen ten real GPU configurations, comparing finite latent hashes and adjacent baseline timing; remeasure promising candidates before changing defaults. Keep artwork private and review original output in Stock. Explore transferable sibling-engine techniques without assuming DiT kernels are interchangeable with SDXL.
+Implemented a persistent stdio native U-Net predictor and experimental MODEL wrapper for standard ComfyUI KSampler. Accept normalized FP32 NHWC latent, context and fully embedded SDXL ADM; reuse one native session per sample, validate finite tensors and dimensions, bound cross-attention KV cache to the current context and close the child on completion/interruption. Real ComfyUI 0.37.0 WAI v17 / Detail Tweaker XL 0.5 model, 0.25 upstream CLIP, 512×768 / 6 steps / DPM++ 2M Karras / CFG 5 / seed 391803: standard KSampler on native MODEL and stock MODEL both produced images, RGB MAE 6.204/255, PSNR 24.30 dB. Similar composition, neither image suitable for publication. Native graph 23.71 s and stock graph 10.59 s in successive submissions with different cache/setup states; no controlled speed comparison. Stock U-Net still loaded (reported 4897 MB), so no memory-saving claim. Next: avoid redundant stock weight loading and qualify more samplers/LoRAs. UI workflow structure supplied; actual frontend import not verified.
+
+Ten isolated GPU settings screened on WAI v17, 768×1152, 3 steps, CFG 5, seed 42, DPM++ 2M Karras, direct reads, latent-only; 11 interleaved baseline runs, all baseline hashes identical (17c91a353a4e7e06c6c89fe6b36ff86094fa7bfea7006c557fae81dbd7aa39d3). Times are diffusion seconds, candidate vs mean of adjacent baselines:
+
+| Candidate | Baseline | Candidate | Exact latent |
+|---|---:|---:|---|
+| FFN tile 3 | 5.083 | 5.004 | yes |
+| FFN down tile 5 | 5.029 | 5.027 | yes |
+| Attention j-major | 5.017 | 5.039 | yes |
+| Exact cross96 | 4.974 | 4.943 | yes |
+| Prefetch 256 MiB | 4.948 | 4.937 | yes |
+| Four read threads | 4.945 | 4.948 | yes |
+| Attention K64 | 4.939 | 5.009 | no |
+| Arena 256 MiB | 4.948 | 5.044 | yes |
+| GPU sampler | 4.955 | 4.903 | yes |
+| Winograd tile4 | 4.957 | 4.966 | no |
+
+No compelling speed gain; retain baseline. Arena candidate lowered sampled Metal peak 1.035→0.997 GB but increased lifetime footprint from roughly 1.045→1.097 GB. Winograd tile4 also increased sampled Metal peak to 1.351 GB. These are short existing-kernel setting screens, not ten novel kernel implementations. Reproduce with `scripts/benchmark-metal.py CHECKPOINT examples/gallery-rain.json OUTPUT --screen --width 768 --height 1152 --steps 3 --cfg 5 --seed 42`. Longer qualification and targeted new kernels remain. Private original-image evaluations saved separately; no public artwork.
 
 ## Sibling Metal engines and standard SDXL conditioning — 2026-12-11
 

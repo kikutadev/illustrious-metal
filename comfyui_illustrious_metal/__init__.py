@@ -443,7 +443,34 @@ class IllustriousMetalEdit(IllustriousMetalGenerate):
                              init_image=image, mask=mask, denoise=denoise)
 
 
+class IllustriousMetalModel:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required":{"model":("MODEL",),"checkpoint":(_files("checkpoints"),)},
+                "optional":{"loras":("ILLUSTRIOUS_METAL_LORAS",)}}
+    RETURN_TYPES = ("MODEL",)
+    FUNCTION = "wrap"
+    CATEGORY = "Illustrious Metal"
+
+    @classmethod
+    def IS_CHANGED(cls, checkpoint, **kwargs):
+        binary,_ = _engine()
+        return (_signature(binary),_signature(folder_paths.get_full_path_or_raise("checkpoints",checkpoint)))
+
+    def wrap(self,model,checkpoint,loras=None):
+        from .native_model import wrap_model
+        binary,_ = _engine()
+        checkpoint = folder_paths.get_full_path_or_raise("checkpoints",checkpoint)
+        command = [str(binary),"unet-server",str(checkpoint)]
+        for path,strength,*clip in loras or ():
+            if (clip[0] if clip and clip[0] is not None else strength)!=0:
+                raise ValueError("Apply CLIP LoRA upstream; native strength_clip must be zero")
+            command.extend(["--lora",str(path),"--lora-scale",str(strength),"--lora-clip-scale","0"])
+        return (wrap_model(model,checkpoint,command),)
+
+
 NODE_CLASS_MAPPINGS = {
+    "IllustriousMetalModel": IllustriousMetalModel,
     "IllustriousMetalLoRA": IllustriousMetalLoRA,
     "IllustriousMetalGenerate": IllustriousMetalGenerate,
     "IllustriousMetalEdit": IllustriousMetalEdit,
@@ -452,6 +479,7 @@ NODE_CLASS_MAPPINGS = {
     "IllustriousMetalConditionedSample": IllustriousMetalConditionedSample,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "IllustriousMetalModel": "Illustrious Metal MODEL (Experimental)",
     "IllustriousMetalLoRA": "Illustrious Metal LoRA",
     "IllustriousMetalGenerate": "Illustrious Metal Generate",
     "IllustriousMetalEdit": "Illustrious Metal Edit",

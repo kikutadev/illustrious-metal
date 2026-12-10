@@ -28,6 +28,7 @@ def main():
     parser.add_argument("--mps", action="store_true", help="Also render an ordinary ComfyUI KSampler graph (seed matched, not noise matched)")
     parser.add_argument("--edit", action="store_true", help="Test a masked edit and verify exact outside-mask pixels")
     parser.add_argument("--shared", action="store_true", help="Use shared standard NOISE/SIGMAS/LATENT and compare native and MPS samplers")
+    parser.add_argument("--native-model", action="store_true", help="Test standard KSampler with native MODEL wrapper and compare stock")
     parser.add_argument("--conditioned", action="store_true", help="Share the actual standard SDXL CONDITIONING tensors with native sampling")
     parser.add_argument("--refine", action="store_true", help="Test standard LatentUpscale and partial SIGMAS with a second native sampler")
     parser.add_argument("--batch-count", type=int, default=1, help="Validate native sampling of a standard empty LATENT batch")
@@ -35,6 +36,8 @@ def main():
     parser.add_argument("--refine-width", type=int, default=640)
     parser.add_argument("--refine-height", type=int, default=640)
     args = parser.parse_args()
+    if args.native_model and (not args.mps or args.shared or args.edit or args.refine or args.batch_count > 1):
+        parser.error('--native-model requires standalone --mps')
     if args.conditioned and (not args.shared or not args.mps or args.edit or args.refine or args.batch_count > 1):
         parser.error("--conditioned requires a standalone --mps --shared test")
     if args.latent_only and (not args.refine or args.edit or args.mps or args.shared or args.batch_count > 1):
@@ -180,6 +183,22 @@ def main():
                     graph["1"]["class_type"]="IllustriousMetalLatent"
                     graph["200"]["inputs"]["samples"]=["1",0]
                     graph["2"]["inputs"]=graph.pop("203")["inputs"]
+                if args.native_model:
+                    graph.update({
+                        "100":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":checkpoint.name}},
+                        "101":{"class_type":"IllustriousMetalModel","inputs":{"model":["100",0],"checkpoint":checkpoint.name,"loras":["3",0]}},
+                        "102":{"class_type":"LoraLoader","inputs":{"model":["100",0],"clip":["100",1],"lora_name":adapter.name,"strength_model":0.0,"strength_clip":args.strength_clip}},
+                        "103":{"class_type":"CLIPTextEncode","inputs":{"clip":["102",1],"text":profile["prompt"]}},
+                        "104":{"class_type":"CLIPTextEncode","inputs":{"clip":["102",1],"text":profile["negative_prompt"]}},
+                        "105":{"class_type":"EmptyLatentImage","inputs":{"width":args.width,"height":args.height,"batch_size":1}},
+                        "106":{"class_type":"KSampler","inputs":{"model":["101",0],"positive":["103",0],"negative":["104",0],"latent_image":["105",0],"seed":391803,"steps":args.steps,"cfg":5,"sampler_name":"dpmpp_2m","scheduler":"karras","denoise":1}},
+                        "107":{"class_type":"VAEDecode","inputs":{"samples":["106",0],"vae":["100",2]}}
+                    })
+                    graph["3"]["inputs"]["strength_clip"]=0.0
+                    graph["2"]["inputs"]["images"]=["107",0]
+                    del graph["1"]
+                    if len(adapters)!=1:
+                        raise ValueError("Native MODEL test requires one adapter")
                 native = submit(graph, "native")
                 if args.refine:
                     from PIL import Image
