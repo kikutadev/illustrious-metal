@@ -2,6 +2,15 @@
 
 Goal: create beautiful high-resolution character illustrations with the fastest practical native Apple Silicon workflow. Keep the character central. Optimize quality-preserving latency first, then memory; test approximations separately. Do not trade away the ability to control image composition and details. No MLX dependency in native inference.
 
+## ComfyUI integration and real-art validation
+
+Goal: Mac users can generate through a normal ComfyUI workflow with the native engine, use checkpoint and popular SDXL/Illustrious LoRAs from ComfyUI's model folders, and connect the generated IMAGE to standard preview/save/postprocessing nodes. Preserve the standalone Rust/Metal engine and its low-memory path.
+
+- First deliver a custom generation node and chainable LoRA configuration nodes using the existing CLI, an importable workflow, installation instructions and actual ComfyUI execution validation. Be explicit that this is not a drop-in MODEL/CLIP/KSampler backend; investigate that deeper integration after the first working workflow.
+- Test real, widely used compatible LoRAs (style, detail, lighting; separately test unsupported formats), scales 0/0.5/1 and combinations; compare with standard ComfyUI on matching inputs. Record source/version, license, trigger words, adapter hash, settings, timings and visual results.
+- Build a public gallery of original, visually reviewed generated art with reproducible prompts and settings, not copies of private reference images or model weights. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
+- Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
+
 ## Native LoRA
 
 Implemented 2026-12-10: native session overlays with conventional Kohya U-Net and CLIP-L/G adapters, independent scales, FP32 accumulation and FP16 weight storage. No merged checkpoint required. All 43 Rust tests passed including CPU/Metal merge comparisons. Real WAI v17 checkpoint, 256×256/2 steps, synthetic rank-2 adapters targeting U-Net and CLIP: zero-scale latent byte-identical to baseline; single and combined adapters changed latents. Reproduce with scripts/check-lora-render.py. Real style LoRAs and high-resolution art quality still need evaluation; unsupported formats fail explicitly.
@@ -48,13 +57,13 @@ The tuned configuration adds `--ffn-tile 3 --ffn-down-tile 5 --attn-jmajor --cro
 | Work | Status / experiment |
 |---|---|
 | Masked crop refinement / latent reuse | Implemented; test more poses, hands, eyes and clothing, preserve pixels outside mask. |
-| LoRA support | Offline U-Net merge implemented; expand CLIP, multi-adapter and supported formats; runtime fusion/cache where worthwhile. |
+| LoRA support | Native U-Net/CLIP multi-adapter overlays implemented; validate real adapters and extend supported formats based on observed failures. |
 | Weighted prompts and spatial conditions | Explicit numeric token weights implemented (empty-context interpolation, dual CLIP, unweighted pooled output); unit-weight identity and positive/negative interpolation verified on real WAI v17; image effects are not monotonic and require visual checks. Word-safe CLIP framing and explicit BREAK are implemented; compare frame order and style/subject separation in matched image tests. Region and step controls remain future work. |
 | ControlNet / IP-Adapter | Independently implement residual and image-attention conditioning for matching SDXL weights; pose, depth, line art, identity. |
 | High-resolution finishing | Preview, selective refinement, high-res pass; compare against native full-size baseline, protect eyes/hair/line art. |
 | VFX | Separate Metal compositing for bloom, rim lights, emissive particles, depth-aware haze and lens effects; keep character silhouette and face readable, compare actual illustrations. |
 | Model weakness evaluation | Diverse adult character scenes: hands interacting with objects, foreshortening, overlapping subjects, complex clothing, precise lighting, text. Distinguish observed failure from hypotheses. |
-| External workflow | Stable CLI recipes first; simple local GUI only after underlying controls and metrics are reliable. |
+| External workflow | ComfyUI custom generation and adapter nodes first; deeper graph-level integration after practical workflow validation. |
 
 ## Benchmark method
 
