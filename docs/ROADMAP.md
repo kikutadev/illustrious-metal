@@ -11,6 +11,10 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - All prior gallery images are withdrawn at the owner's request. Keep generation candidates private, independently review each original in the artwork library and obtain owner approval before any future public gallery publication. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
+## Current pass: sibling Metal engines and ComfyUI conditioning
+
+Compare the in-house Anima Metal and P-Image-OSS Metal research, rather than treating stock MPS as the requested sibling comparison. Test the P-Image exact attention accumulator rescale skip on SDXL with matched outputs and timings; reject regressions. Investigate reuse of Anima's progressive resolution lessons without importing DiT-specific RoPE. Add standard SDXL CONDITIONING input if its supported subset can be validated; keep unsupported conditioning explicit. Review original private artwork and keep the gallery withdrawn.
+
 ## Independent adapter strengths and latent-only sampling — 2026-12-11
 
 - Independent U-Net / CLIP-L+G adapter scales implemented in native CLI, library and ComfyUI node. Real Detail Tweaker XL on WAI v17, 256×256, two DPM++ 2M Karras steps, seed 42, CFG 5: no adapter and model/CLIP 0/0 produced byte-identical PNG and latent; legacy 0.5 and explicit 0.5/0.5 were also byte-identical. Model-only 0.5/0 and CLIP-only 0/0.5 each changed the output. Overlay sizes: both 5,829,492,736 B, model-only 4,415,488,000 B, CLIP-only 1,414,004,736 B, zero 0 B. These are different output conditions, not equivalent-output speedups.
