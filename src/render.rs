@@ -69,8 +69,11 @@ pub fn run(
     let cached = condition_cache
         .as_ref()
         .and_then(|c| c.get(tokenizer, prompt, negative_key));
-    let text_cache_hit = cached.is_some();
-    let (encoded, tokenizer_time, text_time) = if let Some(c) = cached {
+    let text_cache_hit = request.conditioning.is_none() && cached.is_some();
+    model.state.conditioning_size.set(request.conditioning_size);
+    let (encoded, tokenizer_time, text_time) = if let Some(c) = &request.conditioning {
+        (c.clone(), 0., 0.)
+    } else if let Some(c) = cached {
         (c, 0., text_start.elapsed().as_secs_f64())
     } else {
         let tok = text::Tokenizer::new(tokenizer)?;
@@ -239,6 +242,10 @@ pub fn run(
     crate::metrics::add_config(&mut r, model);
     r["loras"] = model.weights.lora_report.clone();
     r["text_cache_hit"] = json!(text_cache_hit);
+    r["external_conditioning"] = json!(request.conditioning.is_some());
+    r["conditioning_size"] = json!(request.conditioning_size);
+    r["positive_context_tokens"] = json!(pos.context.len() / 2048);
+    r["negative_context_tokens"] = json!(neg.as_ref().map(|n| n.context.len() / 2048));
     r["tokenizer_seconds"] = json!(tokenizer_time);
     r["text_total_seconds"] = json!(text_total);
     r["size"] = json!([canvas_w, canvas_h]);
@@ -297,7 +304,7 @@ pub fn run(
             let (pos_out, neg_out, neg_offset) = if let Some(ref neg) =
                 neg.as_ref().filter(|_| scale != 1.)
             {
-                if model.options.inference.cfg_batch {
+                if model.options.inference.cfg_batch && pos.context.len() == neg.context.len() {
                     let y = model.unet_pair(
                         &input,
                         &pos.context,
@@ -352,7 +359,7 @@ pub fn run(
                     .map(|(p, d)| p + (scale - 1.) * d)
                     .collect()
             } else if let Some(ref neg) = neg.as_ref().filter(|_| scale != 1.) {
-                if model.options.inference.cfg_batch {
+                if model.options.inference.cfg_batch && pos.context.len() == neg.context.len() {
                     let y = model.unet_pair(
                         &input,
                         &pos.context,

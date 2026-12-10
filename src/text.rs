@@ -229,6 +229,39 @@ impl ConditionCache {
     }
 }
 impl EncodedConditions {
+    pub(crate) fn from_files(positive: &str, negative: &str) -> Result<Self> {
+        fn load(path: &str) -> Result<Rc<Conditions>> {
+            let bytes = fs::metadata(path)?.len();
+            ensure!(
+                bytes >= ((77 * 2048 + 1280) * 4) as u64
+                    && bytes <= ((MAX_FRAMES * 77 * 2048 + 1280) * 4) as u64
+                    && bytes % 4 == 0,
+                "external conditioning file size"
+            );
+            let mut context = crate::util::raw(path)?;
+            ensure!(
+                context.len() > 1280
+                    && (context.len() - 1280) % (77 * 2048) == 0
+                    && context.iter().all(|v| v.is_finite()),
+                "external conditioning shape/finite"
+            );
+            let pooled = context.split_off(context.len() - 1280);
+            Ok(Rc::new(Conditions {
+                context,
+                pooled,
+                ids_l: vec![],
+                ids_g: vec![],
+            }))
+        }
+        let pos = load(positive)?;
+        let neg = load(negative)?;
+        let chunks = pos.context.len().max(neg.context.len()) / (77 * 2048);
+        Ok(Self {
+            pos,
+            neg: Some(neg),
+            chunks,
+        })
+    }
     pub fn encode(
         model: &Model,
         tok: &Tokenizer,
@@ -436,6 +469,30 @@ impl Model<'_> {
 #[cfg(test)]
 mod chunk_tests {
     use super::*;
+    #[test]
+    fn external_conditioning_validates_shape_and_finiteness() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pos = dir.path().join("pos.f32");
+        let neg = dir.path().join("neg.f32");
+        let p = pos.to_str().unwrap();
+        let n = neg.to_str().unwrap();
+        let mut v = vec![1f32; 77 * 2048 + 1280];
+        v[77 * 2048] = 2.;
+        fs::write(&pos, crate::util::bytes(&v))?;
+        let mut nv = vec![3f32; 154 * 2048 + 1280];
+        fs::write(&neg, crate::util::bytes(&nv))?;
+        let c = EncodedConditions::from_files(p, n)?;
+        assert_eq!(c.pos.context.len(), 77 * 2048);
+        assert_eq!(c.pos.pooled[0], 2.);
+        assert_eq!(c.neg.unwrap().context.len(), 154 * 2048);
+        assert_eq!(c.chunks, 2);
+        nv[0] = f32::NAN;
+        fs::write(&neg, crate::util::bytes(&nv))?;
+        assert!(EncodedConditions::from_files(p, n).is_err());
+        fs::write(&neg, crate::util::bytes(&v[..v.len() - 1]))?;
+        assert!(EncodedConditions::from_files(p, n).is_err());
+        Ok(())
+    }
     #[test]
     fn condition_cache_matches_exact_text_and_guidance() {
         let mut cache = ConditionCache::default();

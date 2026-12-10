@@ -1,0 +1,122 @@
+{
+  "1": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": {
+      "ckpt_name": "wai-v17.safetensors"
+    }
+  },
+  "2": {
+    "class_type": "CLIPTextEncodeSDXL",
+    "inputs": {
+      "clip": [
+        "1",
+        1
+      ],
+      "width": 768,
+      "height": 1152,
+      "crop_w": 0,
+      "crop_h": 0,
+      "target_width": 768,
+      "target_height": 1152,
+      "text_g": "masterpiece, best quality, adult woman, moonlit garden, elegant blue coat, soft light",
+      "text_l": "masterpiece, best quality, adult woman, moonlit garden, elegant blue coat, soft light"
+    }
+  },
+  "3": {
+    "class_type": "CLIPTextEncodeSDXL",
+    "inputs": {
+      "clip": [
+        "1",
+        1
+      ],
+      "width": 768,
+      "height": 1152,
+      "crop_w": 0,
+      "crop_h": 0,
+      "target_width": 768,
+      "target_height": 1152,
+      "text_g": "low quality, bad anatomy, watermark, text",
+      "text_l": "low quality, bad anatomy, watermark, text"
+    }
+  },
+  "4": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+      "width": 768,
+      "height": 1152,
+      "batch_size": 1
+    }
+  },
+  "5": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 42
+    }
+  },
+  "6": {
+    "class_type": "BasicScheduler",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "scheduler": "karras",
+      "steps": 20,
+      "denoise": 1
+    }
+  },
+  "7": {
+    "class_type": "IllustriousMetalConditionedSample",
+    "inputs": {
+      "checkpoint": "wai-v17.safetensors",
+      "positive": [
+        "2",
+        0
+      ],
+      "negative": [
+        "3",
+        0
+      ],
+      "seed": 42,
+      "steps": 20,
+      "cfg": 5,
+      "sampler": "dpmpp_2m",
+      "scheduler": "karras",
+      "latent_image": [
+        "4",
+        0
+      ],
+      "noise": [
+        "5",
+        0
+      ],
+      "sigmas": [
+        "6",
+        0
+      ]
+    }
+  },
+  "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "7",
+        0
+      ],
+      "vae": [
+        "1",
+        2
+      ]
+    }
+  },
+  "9": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "8",
+        0
+      ],
+      "filename_prefix": "illustrious-conditioned"
+    }
+  }
+}

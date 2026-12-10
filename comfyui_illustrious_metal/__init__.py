@@ -170,7 +170,7 @@ class IllustriousMetalGenerate:
 
     def generate(self, checkpoint, positive, negative, width, height, seed, steps,
                  cfg, sampler, scheduler, loras=None, init_image=None, mask=None, denoise=1.0,
-                 noise_array=None, explicit_schedule=None, return_latent=False, clean_latent=None, decode_image=True):
+                 noise_array=None, explicit_schedule=None, return_latent=False, clean_latent=None, decode_image=True, conditions=None):
         binary, tokenizer = _engine()
         checkpoint = folder_paths.get_full_path_or_raise("checkpoints", checkpoint)
         # Release unused Comfy model caches before a separate Metal process allocates.
@@ -208,6 +208,13 @@ class IllustriousMetalGenerate:
                 schedule_path = root / "schedule.json"
                 schedule_path.write_text(json.dumps(explicit_schedule), encoding="utf-8")
                 cmd.extend(["--schedule", str(schedule_path)])
+            if conditions is not None:
+                pos, neg, sizes = conditions
+                for data, flag, name in [(pos,"--conditioning","positive"),(neg,"--conditioning-negative","negative")]:
+                    path = root / (name+".f32")
+                    data.astype("<f4").tofile(path)
+                    cmd.extend([flag,str(path)])
+                cmd.extend(["--conditioning-size",",".join(map(str,sizes))])
             if not decode_image:
                 if not return_latent:
                     raise ValueError("Latent-only output requires a LATENT return")
@@ -234,6 +241,30 @@ class IllustriousMetalGenerate:
 
 def _array(tensor):
     return tensor.detach().cpu().float().numpy()
+
+
+def _conditioning_array(conditioning):
+    if len(conditioning) != 1:
+        raise ValueError("Only one global SDXL CONDITIONING entry is supported")
+    tokens, meta = conditioning[0]
+    allowed = {"pooled_output","width","height","crop_w","crop_h","target_width","target_height"}
+    unknown = set(meta) - allowed
+    if unknown:
+        raise ValueError("Unsupported CONDITIONING metadata: "+", ".join(sorted(unknown)))
+    ctx = _array(tokens)
+    pooled = _array(meta["pooled_output"]) if meta.get("pooled_output") is not None else None
+    if ctx.ndim != 3 or ctx.shape[0] != 1 or ctx.shape[2] != 2048 or not 77 <= ctx.shape[1] <= 8*77 or ctx.shape[1]%77:
+        raise ValueError("Expected SDXL context [1,77*N,2048], N=1..8")
+    if pooled is None or pooled.shape != (1,1280):
+        raise ValueError("Expected SDXL pooled_output [1,1280]")
+    w,h = meta.get("width",768),meta.get("height",768)
+    sizes = (h,w,meta.get("crop_h",0),meta.get("crop_w",0),meta.get("target_height",h),meta.get("target_width",w))
+    if any(type(v) is not int or not 0 <= v <= 16384 for v in sizes) or any(sizes[i] == 0 for i in (0,1,4,5)):
+        raise ValueError("Invalid SDXL conditioning dimensions")
+    arr = np.concatenate([ctx.ravel(),pooled.ravel()])
+    if not np.isfinite(arr).all():
+        raise ValueError("Nonfinite CONDITIONING")
+    return arr,sizes
 
 
 def _sdxl_schedule(sigmas):
@@ -316,7 +347,7 @@ class IllustriousMetalSample(IllustriousMetalGenerate):
     FUNCTION = "sample"
 
     def sample(self, checkpoint, positive, negative, seed, steps, cfg, sampler,
-               scheduler, latent_image, loras=None, noise=None, sigmas=None):
+               scheduler, latent_image, loras=None, noise=None, sigmas=None, conditions=None):
         samples = _array(latent_image["samples"])
         if samples.ndim != 4 or samples.shape[1] != 4 or not 1 <= samples.shape[0] <= 16:
             raise ValueError("Expected SDXL LATENT [B,4,H,W] with batch size 1–16")
@@ -344,13 +375,15 @@ class IllustriousMetalSample(IllustriousMetalGenerate):
         if nonempty or (schedule is not None and schedule["sigmas"][0] < 14.61464 * 0.999):
             clean = np.ascontiguousarray(samples.transpose(0,2,3,1) * np.float32(0.13025))
         if samples.shape[0] > 1:
+            if conditions is not None:
+                raise ValueError("External CONDITIONING currently supports single-image LATENT")
             if clean is not None:
                 raise ValueError("Batch sampling currently requires empty LATENT and full denoise")
             result = _batch_generate(checkpoint,positive,negative,width,height,seed,steps,cfg,sampler,scheduler,loras,samples.shape[0],noise_array,schedule,decode_image=self.DECODE_IMAGE)
         else:
             result = self.generate(checkpoint, positive, negative, width, height, seed,
                                    steps, cfg, sampler, scheduler, loras,
-                                   noise_array=noise_array, explicit_schedule=schedule, return_latent=True, clean_latent=clean, decode_image=self.DECODE_IMAGE)
+                                   noise_array=noise_array, explicit_schedule=schedule, return_latent=True, clean_latent=clean, decode_image=self.DECODE_IMAGE, conditions=conditions)
         return result if self.DECODE_IMAGE else (result[2],result[1])
 
 
@@ -358,6 +391,30 @@ class IllustriousMetalLatent(IllustriousMetalSample):
     DECODE_IMAGE = False
     RETURN_TYPES = ("LATENT", "STRING")
     RETURN_NAMES = ("latent", "metrics_json")
+
+
+class IllustriousMetalConditionedSample(IllustriousMetalSample):
+    DECODE_IMAGE = False
+    RETURN_TYPES = ("LATENT", "STRING")
+    RETURN_NAMES = ("latent", "metrics_json")
+    FUNCTION = "sample_conditioned"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        inputs = super().INPUT_TYPES()
+        inputs["required"]["positive"] = ("CONDITIONING",)
+        inputs["required"]["negative"] = ("CONDITIONING",)
+        return inputs
+
+    def sample_conditioned(self,checkpoint,positive,negative,seed,steps,cfg,sampler,scheduler,latent_image,loras=None,noise=None,sigmas=None):
+        pos,ps = _conditioning_array(positive)
+        neg,ns = _conditioning_array(negative)
+        if ps != ns:
+            raise ValueError("Positive and negative SDXL size metadata must match")
+        for _,strength,*clip in loras or ():
+            if (clip[0] if clip and clip[0] is not None else strength) != 0:
+                raise ValueError("CLIP LoRA must be applied upstream; set native strength_clip to zero")
+        return self.sample(checkpoint,"","",seed,steps,cfg,sampler,scheduler,latent_image,loras,noise,sigmas,conditions=(pos,neg,ps))
 
 
 class IllustriousMetalEdit(IllustriousMetalGenerate):
@@ -392,6 +449,7 @@ NODE_CLASS_MAPPINGS = {
     "IllustriousMetalEdit": IllustriousMetalEdit,
     "IllustriousMetalSample": IllustriousMetalSample,
     "IllustriousMetalLatent": IllustriousMetalLatent,
+    "IllustriousMetalConditionedSample": IllustriousMetalConditionedSample,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "IllustriousMetalLoRA": "Illustrious Metal LoRA",
@@ -399,4 +457,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "IllustriousMetalEdit": "Illustrious Metal Edit",
     "IllustriousMetalSample": "Illustrious Metal Sample",
     "IllustriousMetalLatent": "Illustrious Metal Latent",
+    "IllustriousMetalConditionedSample": "Illustrious Metal Conditioned Sample",
 }

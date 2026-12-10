@@ -160,6 +160,34 @@ class BridgeTests(unittest.TestCase):
             image, metrics, latent=self.bridge.IllustriousMetalGenerate().generate("m","p","n",256,256,42,2,5,"euler","normal",return_latent=True)
         np.testing.assert_array_equal(latent["samples"],raw.transpose(2,0,1)[None]/np.float32(0.13025))
 
+    def test_external_conditioning_contract(self):
+        class Tensor:
+            def __init__(self,a): self.a=a
+            def detach(self): return self
+            def cpu(self): return self
+            def float(self): return self
+            def numpy(self): return self.a
+        ctx=Tensor(np.ones((1,77,2048),np.float32))
+        pooled=Tensor(np.full((1,1280),2,np.float32))
+        entry=[[ctx,{"pooled_output":pooled,"width":512,"height":768,"crop_w":0,"crop_h":8,"target_width":896,"target_height":1152}]]
+        data,sizes=self.bridge._conditioning_array(entry)
+        self.assertEqual(sizes,(768,512,8,0,1152,896))
+        self.assertEqual(data.size,77*2048+1280)
+        np.testing.assert_array_equal(data[-1280:],np.full(1280,2,np.float32))
+        self.assertEqual(self.bridge._conditioning_array([[ctx,{"pooled_output":pooled}]])[1],(768,768,0,0,768,768))
+        for bad in ([],entry*2,[[ctx,dict(entry[0][1],mask=ctx)]],[[ctx,{}]],[[Tensor(np.zeros((1,77,768))),{"pooled_output":pooled}]],[[Tensor(np.full((1,77,2048),np.nan)),{"pooled_output":pooled}]]):
+            with self.assertRaises(ValueError):
+                self.bridge._conditioning_array(bad)
+        node=self.bridge.IllustriousMetalConditionedSample()
+        self.assertEqual(node.INPUT_TYPES()["required"]["positive"],("CONDITIONING",))
+        with patch.object(node,"sample",return_value="sent") as sample:
+            self.assertEqual(node.sample_conditioned("m",entry,entry,42,2,5,"euler","normal",{}),"sent")
+            self.assertEqual(sample.call_args.kwargs["conditions"][2],sizes)
+        with self.assertRaisesRegex(ValueError,"CLIP LoRA"):
+            node.sample_conditioned("m",entry,entry,42,2,5,"euler","normal",{},loras=(("a",0.5),))
+        with self.assertRaisesRegex(ValueError,"metadata must match"):
+            node.sample_conditioned("m",entry,[[ctx,{"pooled_output":pooled}]],42,2,5,"euler","normal",{})
+
     def test_latent_only_output_needs_no_png(self):
         class Tensor:
             def __init__(self,a): self.a=a
@@ -225,6 +253,12 @@ class BridgeTests(unittest.TestCase):
             self.assertIn(lid,output["links"])
             self.assertEqual(entry["link"],lid)
             self.assertEqual(refine[str(dst)]["inputs"][entry["name"]],[str(src),slot])
+        conditioned = json.loads((ROOT / "workflows/conditioned-api.json").read_text())
+        required = self.bridge.IllustriousMetalConditionedSample.INPUT_TYPES()["required"]
+        self.assertTrue(set(required) <= set(conditioned["7"]["inputs"]))
+        self.assertEqual(conditioned["7"]["inputs"]["positive"],["2",0])
+        self.assertEqual(conditioned["7"]["inputs"]["negative"],["3",0])
+        self.assertEqual(conditioned["8"]["inputs"]["samples"],["7",0])
         dual = json.loads((ROOT / "workflows/generate-loras-api.json").read_text())
         self.assertEqual(dual["1"]["inputs"]["loras"], ["4",0])
         self.assertEqual(dual["4"]["inputs"]["previous"], ["3",0])

@@ -147,6 +147,8 @@ pub(crate) struct RenderRequest {
     pub(crate) gpu_sampling: bool,
     pub(crate) checkpoint_every: usize,
     pub(crate) latent_only: bool,
+    pub(crate) conditioning: Option<crate::text::EncodedConditions>,
+    pub(crate) conditioning_size: Option<[usize; 6]>,
 }
 
 impl RenderRequest {
@@ -234,6 +236,39 @@ impl RenderRequest {
             .unwrap_or(0.);
         let gpu_sampling = a.has("--gpu-sampler");
         let checkpoint_every = a.num("--latent-checkpoint-every", 1)?;
+        let conditioning = match (a.get("--conditioning"), a.get("--conditioning-negative")) {
+            (Some(pos), Some(neg)) => Some(crate::text::EncodedConditions::from_files(pos, neg)?),
+            (None, None) => None,
+            _ => anyhow::bail!("both conditioning files are required"),
+        };
+        ensure!(
+            conditioning.is_none()
+                || a.loras
+                    .iter()
+                    .all(|(_, m, c)| c.unwrap_or(m.unwrap_or(1.)) == 0.),
+            "external conditioning requires zero native CLIP LoRA strength"
+        );
+        let conditioning_size = a
+            .get("--conditioning-size")
+            .map(|s| -> Result<[usize; 6]> {
+                let values = s
+                    .split(',')
+                    .map(str::parse::<usize>)
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let sizes: [usize; 6] = values
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("conditioning-size needs six values"))?;
+                ensure!(
+                    sizes.iter().all(|&v| v <= 16384) && [0, 1, 4, 5].iter().all(|&i| sizes[i] > 0),
+                    "invalid SDXL conditioning size"
+                );
+                Ok(sizes)
+            })
+            .transpose()?;
+        ensure!(
+            conditioning_size.is_none() || conditioning.is_some(),
+            "conditioning-size requires external conditioning"
+        );
         Self {
             width: w,
             height: h,
@@ -269,6 +304,8 @@ impl RenderRequest {
             gpu_sampling,
             checkpoint_every,
             latent_only: a.has("--latent-only"),
+            conditioning,
+            conditioning_size,
         }
         .validate(options, fast_math)
     }
@@ -280,6 +317,16 @@ impl RenderRequest {
         let (cfg, cfg_end) = (self.cfg, self.cfg_end);
         let init = &self.init;
         let editing = init.is_some() || self.init_latent.is_some();
+        ensure!(
+            self.conditioning.is_none()
+                || (self.region.is_none()
+                    && self.cache_interval == 1
+                    && self.cfg_skip.is_empty()
+                    && self.spatial_steps.is_empty()
+                    && self.ffn_steps.is_empty()
+                    && self.merge_steps.is_empty()),
+            "external conditioning does not support experimental reuse or crop regions"
+        );
         ensure!(
             !self.latent_only || (self.mask_path.is_none() && self.region.is_none()),
             "latent-only does not support pixel compositing or crop regions"
@@ -553,6 +600,12 @@ mod tests {
         assert_eq!(r.sigmas.len(), 5);
         assert_eq!(r.prompt, "silver hair");
         assert_eq!(r.cfg_end, 1.);
+    }
+    #[test]
+    fn external_conditioning_rejects_missing_pair_and_orphan_sizes() {
+        assert!(parse(&["--conditioning", "p.f32"]).is_err());
+        assert!(parse(&["--conditioning-negative", "n.f32"]).is_err());
+        assert!(parse(&["--conditioning-size", "768,768,0,0,768,768"]).is_err());
     }
     #[test]
     fn latent_only_rejects_pixel_compositing() {

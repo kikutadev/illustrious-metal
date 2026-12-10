@@ -225,7 +225,14 @@ impl Model<'_> {
         let mut adm = Vec::with_capacity(batch * 2816);
         for branch in 0..batch {
             adm.extend_from_slice(&pooled[branch * 1280..(branch + 1) * 1280]);
-            for a in [x.h / batch * 8, x.w * 8, 0, 0, x.h / batch * 8, x.w * 8] {
+            for a in self.state.conditioning_size.get().unwrap_or([
+                x.h / batch * 8,
+                x.w * 8,
+                0,
+                0,
+                x.h / batch * 8,
+                x.w * 8,
+            ]) {
                 adm.extend(sinusoidal(a as f32, 256));
             }
         }

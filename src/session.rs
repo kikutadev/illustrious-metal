@@ -278,6 +278,8 @@ impl Generation {
             gpu_sampling: self.gpu_sampler,
             checkpoint_every: 0,
             latent_only: false,
+            conditioning: None,
+            conditioning_size: None,
         }
         .validate(options, fast_math)
     }

@@ -28,12 +28,15 @@ def main():
     parser.add_argument("--mps", action="store_true", help="Also render an ordinary ComfyUI KSampler graph (seed matched, not noise matched)")
     parser.add_argument("--edit", action="store_true", help="Test a masked edit and verify exact outside-mask pixels")
     parser.add_argument("--shared", action="store_true", help="Use shared standard NOISE/SIGMAS/LATENT and compare native and MPS samplers")
+    parser.add_argument("--conditioned", action="store_true", help="Share the actual standard SDXL CONDITIONING tensors with native sampling")
     parser.add_argument("--refine", action="store_true", help="Test standard LatentUpscale and partial SIGMAS with a second native sampler")
     parser.add_argument("--batch-count", type=int, default=1, help="Validate native sampling of a standard empty LATENT batch")
     parser.add_argument("--latent-only", action="store_true", help="Skip the first native decode in the refinement graph")
     parser.add_argument("--refine-width", type=int, default=640)
     parser.add_argument("--refine-height", type=int, default=640)
     args = parser.parse_args()
+    if args.conditioned and (not args.shared or not args.mps or args.edit or args.refine or args.batch_count > 1):
+        parser.error("--conditioned requires a standalone --mps --shared test")
     if args.latent_only and (not args.refine or args.edit or args.mps or args.shared or args.batch_count > 1):
         parser.error("--latent-only requires a standalone --refine test")
     comfy, checkpoint, adapter, output = [p.resolve() for p in (args.comfy,args.checkpoint,args.adapter,args.output)]
@@ -133,6 +136,16 @@ def main():
                     graph["108"]["inputs"]["model"] = model
                     graph["109"]["inputs"]["clip"] = clip
                     graph["110"]["inputs"]["clip"] = clip
+                    if args.conditioned:
+                        graph["1"]["class_type"] = "IllustriousMetalConditionedSample"
+                        inputs.update(positive=["109",0],negative=["110",0])
+                        for i in range(3,3+len(adapters)):
+                            graph[str(i)]["inputs"]["strength_clip"] = 0.0
+                        for i,key in [("109","prompt"),("110","negative_prompt")]:
+                            graph[i]={"class_type":"CLIPTextEncodeSDXL","inputs":{"clip":clip,"text_g":profile[key],"text_l":profile[key],"width":args.width,"height":args.height,"crop_w":0,"crop_h":0,"target_width":args.width,"target_height":args.height}}
+                        graph["104"]["inputs"]["samples"]=["1",0]
+                        graph["2"]["inputs"]["images"]=["104",0]
+                        del graph["105"]
                 if args.batch_count > 1:
                     if args.refine or args.shared or args.edit or args.mps:
                         raise ValueError("Batch test must run separately")
@@ -177,7 +190,9 @@ def main():
                     print("Standard LatentUpscale and partial schedule refinement succeeded",flush=True)
                 if args.shared:
                     history = json.loads((output/"native-history.json").read_text())
-                    assert all(k in history["outputs"] for k in ("2","105","112"))
+                    assert all(k in history["outputs"] for k in (("2","112") if args.conditioned else ("2","105","112")))
+                    if args.conditioned:
+                        print("Shared standard SDXL CONDITIONING and LoRA strengths succeeded",flush=True)
                     print("Shared NOISE/SIGMAS and standard VAE decode succeeded",flush=True)
                 if args.edit:
                     from PIL import Image

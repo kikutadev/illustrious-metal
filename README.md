@@ -12,7 +12,7 @@ High-resolution character illustration, batch generation and masked refinement f
 
 ## ComfyUI (native generation and editing)
 
-Use the [ComfyUI custom nodes](comfyui_illustrious_metal/README.md) to run native Metal generation, chain LoRAs, and edit standard IMAGE/MASK inputs. Actual ComfyUI 0.37.0 graphs verified generation, two real LoRAs, SaveImage, and exact outside-mask pixels. [Import a two-LoRA workflow](comfyui_illustrious_metal/workflows/generate-loras.json). The Sample node additionally accepts standard LATENT, NOISE and SIGMAS, returns a standard SDXL LATENT, supports full-denoise batches, and interoperates with LatentUpscale and VAE Decode. [Sample API workflow](comfyui_illustrious_metal/workflows/sample-api.json). For high-resolution refinement, import [Latent-only first pass](comfyui_illustrious_metal/workflows/latent-refine.json) to skip intermediate decoding. LoRA model and CLIP strengths can be set independently. Standard MODEL/CLIP/KSampler interchangeability is not yet supported.
+Use the [ComfyUI custom nodes](comfyui_illustrious_metal/README.md) to run native Metal generation, chain LoRAs, and edit standard IMAGE/MASK inputs. Actual ComfyUI 0.37.0 graphs verified generation, two real LoRAs, SaveImage, and exact outside-mask pixels. [Import a two-LoRA workflow](comfyui_illustrious_metal/workflows/generate-loras.json). The Sample node additionally accepts standard LATENT, NOISE and SIGMAS, returns a standard SDXL LATENT, supports full-denoise batches, and interoperates with LatentUpscale and VAE Decode. [Sample API workflow](comfyui_illustrious_metal/workflows/sample-api.json). For high-resolution refinement, import [Latent-only first pass](comfyui_illustrious_metal/workflows/latent-refine.json) to skip intermediate decoding. LoRA model and CLIP strengths can be set independently. The Conditioned Sample node also accepts standard SDXL CLIP CONDITIONING, bypassing native text encoding: [API graph](comfyui_illustrious_metal/workflows/conditioned-api.json). Standard MODEL/KSampler replacement is not yet supported.
 
 Before rendering a real adapter, optionally check tensor compatibility with `target/release/illustrious-metal inspect-lora CHECKPOINT ADAPTER 0.5`. The example image gallery has been withdrawn. Real renders with five adapters and shared-noise ComfyUI/MPS comparisons are technical validation only; see the roadmap. The file-backed LoRA overlay reduced peak physical footprint from 8.60 to 3.16 GiB on a matched 1024×1280, 20-step render, with identical PNG and latent hashes. [Validation details](docs/ROADMAP.md#iterative-validation--2026-12-11).
 
@@ -87,6 +87,8 @@ target/release/illustrious-metal render-batch \
   /path/to/model.safetensors jobs.json --tokenizer assets/clip-tokenizer \
   --preset stream --direct-weight-read --steps 10 --sampler dpmpp_2m --scheduler karras --cfg 6
 ```
+
+External SDXL conditioning: supply `--conditioning POS.f32 --conditioning-negative NEG.f32`, each a little-endian FP32 concatenation of [77×N,2048] context (N=1–8) and 1280 pooled values. Optional `--conditioning-size H,W,CROP_H,CROP_W,TARGET_H,TARGET_W` sets common ADM size/crop metadata; omitted uses render size. Native CLIP adapter strength must be zero. External conditioning bypasses text encoding and rejects experimental reuse/crop-region modes.
 
 Use `--latent-only` with `render` or `render-batch` to write final latent and metrics without decoding or writing a PNG. Pixel masks and crop regions require decoding. Use a fresh output prefix.
 

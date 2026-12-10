@@ -16,6 +16,7 @@ pub(crate) struct InferenceState {
     pub(crate) spatial_threshold: Cell<f32>,
     pub(crate) spatial_decisions: RefCell<Vec<serde_json::Value>>,
     pub(crate) batch: Cell<usize>,
+    pub(crate) conditioning_size: Cell<Option<[usize; 6]>>,
     pub(crate) kv_cache: RefCell<HashMap<(String, u64), (Tensor, Tensor)>>,
     pub(crate) context_id: Cell<u64>,
 }
@@ -35,6 +36,7 @@ impl Default for InferenceState {
             spatial_threshold: Cell::new(0.),
             spatial_decisions: RefCell::new(Vec::new()),
             batch: Cell::new(1),
+            conditioning_size: Cell::new(None),
             kv_cache: RefCell::new(HashMap::new()),
             context_id: Cell::new(0),
         }
