@@ -25,6 +25,11 @@ def main():
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument("--mps", action="store_true", help="Also render an ordinary ComfyUI KSampler graph (seed matched, not noise matched)")
     parser.add_argument("--edit", action="store_true", help="Test a masked edit and verify exact outside-mask pixels")
+    parser.add_argument("--shared", action="store_true", help="Use shared standard NOISE/SIGMAS/LATENT and compare native and MPS samplers")
+    parser.add_argument("--refine", action="store_true", help="Test standard LatentUpscale and partial SIGMAS with a second native sampler")
+    parser.add_argument("--batch-count", type=int, default=1, help="Validate native sampling of a standard empty LATENT batch")
+    parser.add_argument("--refine-width", type=int, default=640)
+    parser.add_argument("--refine-height", type=int, default=640)
     args = parser.parse_args()
     comfy, checkpoint, adapter, output = [p.resolve() for p in (args.comfy,args.checkpoint,args.adapter,args.output)]
     output.mkdir(parents=True, exist_ok=True)
@@ -82,13 +87,89 @@ def main():
                             p = output / images[0]["filename"]
                             with Image.open(p) as im:
                                 assert im.size == (args.width,args.height)
+                            if args.batch_count > 1:
+                                assert len(images)==args.batch_count
+                                from PIL import ImageChops
+                                with Image.open(output/images[1]["filename"]) as other, Image.open(p) as first:
+                                    assert ImageChops.difference(other.convert("RGB"),first.convert("RGB")).getbbox() is not None
                             print("Real ComfyUI graph succeeded:",p,flush=True)
                             return p
                         if proc.poll() is not None: raise RuntimeError("ComfyUI exited during generation")
                         time.sleep(1)
                     raise RuntimeError("ComfyUI graph timeout")
 
+                if args.shared:
+                    if not args.mps:
+                        raise ValueError("--shared requires --mps")
+                    graph["1"]["class_type"] = "IllustriousMetalSample"
+                    inputs = graph["1"]["inputs"]
+                    inputs.pop("width")
+                    inputs.pop("height")
+                    inputs.update(latent_image=["100",0],noise=["101",0],sigmas=["103",0])
+                    graph.update({
+                        "100":{"class_type":"EmptyLatentImage","inputs":{"width":args.width,"height":args.height,"batch_size":1}},
+                        "101":{"class_type":"RandomNoise","inputs":{"noise_seed":391803}},
+                        "102":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":checkpoint.name}},
+                        "103":{"class_type":"BasicScheduler","inputs":{"model":["102",0],"scheduler":"karras","steps":args.steps,"denoise":1.0}},
+                        "104":{"class_type":"VAEDecode","inputs":{"samples":["1",2],"vae":["102",2]}},
+                        "105":{"class_type":"SaveImage","inputs":{"images":["104",0],"filename_prefix":"native-latent-standard-vae"}},
+                        "106":{"class_type":"KSamplerSelect","inputs":{"sampler_name":"dpmpp_2m"}},
+                        "107":{"class_type":"SamplerCustomAdvanced","inputs":{"noise":["101",0],"guider":["108",0],"sampler":["106",0],"sigmas":["103",0],"latent_image":["100",0]}},
+                        "108":{"class_type":"CFGGuider","inputs":{"model":["102",0],"positive":["109",0],"negative":["110",0],"cfg":5}},
+                        "109":{"class_type":"CLIPTextEncode","inputs":{"text":profile["prompt"],"clip":["102",1]}},
+                        "110":{"class_type":"CLIPTextEncode","inputs":{"text":profile["negative_prompt"],"clip":["102",1]}},
+                        "111":{"class_type":"VAEDecode","inputs":{"samples":["107",0],"vae":["102",2]}},
+                        "112":{"class_type":"SaveImage","inputs":{"images":["111",0],"filename_prefix":"standard-shared"}}
+                    })
+                    model, clip = ["102",0], ["102",1]
+                    for i, adapter in enumerate(adapters, 120):
+                        graph[str(i)] = {"class_type":"LoraLoader","inputs":{"model":model,"clip":clip,"lora_name":adapter.name,"strength_model":0.5,"strength_clip":0.5}}
+                        model, clip = [str(i),0],[str(i),1]
+                    graph["108"]["inputs"]["model"] = model
+                    graph["109"]["inputs"]["clip"] = clip
+                    graph["110"]["inputs"]["clip"] = clip
+                if args.batch_count > 1:
+                    if args.refine or args.shared or args.edit or args.mps:
+                        raise ValueError("Batch test must run separately")
+                    graph["1"]["class_type"]="IllustriousMetalSample"
+                    inputs=graph["1"]["inputs"]
+                    inputs.pop("width")
+                    inputs.pop("height")
+                    inputs.update(latent_image=["100",0],noise=["101",0],sigmas=["103",0])
+                    graph.update({
+                        "100":{"class_type":"EmptyLatentImage","inputs":{"width":args.width,"height":args.height,"batch_size":args.batch_count}},
+                        "101":{"class_type":"RandomNoise","inputs":{"noise_seed":391803}},
+                        "103":{"class_type":"KarrasScheduler","inputs":{"steps":args.steps,"sigma_max":14.614642,"sigma_min":0.0291675,"rho":7}}
+                    })
+                if args.refine:
+                    if args.shared:
+                        raise ValueError("--refine and --shared are separate tests")
+                    graph["1"]["class_type"]="IllustriousMetalSample"
+                    inputs=graph["1"]["inputs"]
+                    inputs.pop("width")
+                    inputs.pop("height")
+                    inputs.update(latent_image=["100",0],noise=["101",0],sigmas=["103",0])
+                    graph.update({
+                        "100":{"class_type":"EmptyLatentImage","inputs":{"width":args.width,"height":args.height,"batch_size":1}},
+                        "101":{"class_type":"RandomNoise","inputs":{"noise_seed":391803}},
+                        "103":{"class_type":"KarrasScheduler","inputs":{"steps":args.steps,"sigma_max":14.614642,"sigma_min":0.0291675,"rho":7}},
+                        "200":{"class_type":"LatentUpscale","inputs":{"samples":["1",2],"upscale_method":"bislerp","width":args.refine_width,"height":args.refine_height,"crop":"disabled"}},
+                        "201":{"class_type":"SplitSigmas","inputs":{"sigmas":["103",0],"step":args.steps//2}},
+                        "202":{"class_type":"IllustriousMetalSample","inputs":dict(inputs,latent_image=["200",0],sigmas=["201",1])},
+                        "203":{"class_type":"SaveImage","inputs":{"images":["202",0],"filename_prefix":"native-refine"}}
+                    })
                 native = submit(graph, "native")
+                if args.refine:
+                    from PIL import Image
+                    history=json.loads((output/"native-history.json").read_text())
+                    refined=output/history["outputs"]["203"]["images"][0]["filename"]
+                    with Image.open(refined) as im:
+                        assert im.size==(args.refine_width,args.refine_height)
+                    print("Standard LatentUpscale and partial schedule refinement succeeded",flush=True)
+                if args.shared:
+                    history = json.loads((output/"native-history.json").read_text())
+                    assert all(k in history["outputs"] for k in ("2","105","112"))
+                    print("Shared NOISE/SIGMAS and standard VAE decode succeeded",flush=True)
                 if args.edit:
                     from PIL import Image
                     import numpy as np
@@ -110,7 +191,7 @@ def main():
                     assert np.array_equal(before[mask==0],after[mask==0]),"Outside-mask pixels changed"
                     assert not np.array_equal(before[mask!=0],after[mask!=0]),"No inside-mask change"
                     print("Mask outside pixels exact; inside changed",flush=True)
-                if args.mps:
+                if args.mps and not args.shared:
                     standard = {
                         "1":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":checkpoint.name}},
                         "2":{"class_type":"SaveImage","inputs":{"images":["8",0],"filename_prefix":"standard-comfy"}},

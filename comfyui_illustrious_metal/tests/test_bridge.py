@@ -110,6 +110,68 @@ class BridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"one RGB"):
             self.bridge.IllustriousMetalEdit().edit("model.safetensors","p","n",Tensor(np.zeros((2,256,288,3))),0.5,9,2,4,"euler","normal")
 
+    def test_shared_sampler_and_validation(self):
+        class Tensor:
+            def __init__(self, a): self.a = a
+            def detach(self): return self
+            def cpu(self): return self
+            def float(self): return self
+            def numpy(self): return self.a
+        empty = {"samples": Tensor(np.zeros((1,4,32,36),np.float32))}
+        raw = np.arange(1*4*32*36,dtype=np.float32).reshape(1,4,32,36)
+        noise = types.SimpleNamespace(generate_noise=lambda latent: Tensor(raw))
+        sigmas = Tensor(np.array([14.61464, 1.0, 0.0],np.float32))
+        node = self.bridge.IllustriousMetalSample()
+        with patch.object(node,"generate",return_value="sent") as generate:
+            self.assertEqual(node.sample("m","p","n",42,99,5,"dpmpp_2m","karras",empty,noise=noise,sigmas=sigmas),"sent")
+            args, kwargs = generate.call_args
+            self.assertEqual(args[3:7],(288,256,42,2))
+            np.testing.assert_array_equal(kwargs["noise_array"],raw.transpose(0,2,3,1))
+            self.assertEqual(kwargs["explicit_schedule"]["timesteps"][0],999)
+            self.assertTrue(kwargs["return_latent"])
+        for invalid in ({"samples": Tensor(raw)}, dict(empty,noise_mask=Tensor(np.zeros((1,32,36)))), {"samples": Tensor(np.zeros((17,4,32,36)))}):
+            with self.assertRaises(ValueError):
+                node.sample("m","p","n",42,2,5,"euler","karras",invalid)
+        with patch.object(node,"generate",return_value="sent") as generate:
+            node.sample("m","p","n",42,2,5,"euler","normal",{"samples":Tensor(raw)},sigmas=Tensor(np.array([1.,0.1,0.],np.float32)))
+            np.testing.assert_array_equal(generate.call_args.kwargs["clean_latent"],raw.transpose(0,2,3,1)*np.float32(0.13025))
+        for invalid in ([15.,0.1,0.], [14.61464,1.,1.,0.], [14.61464,float("nan"),0.], [14.61464,1.,0.2]):
+            with self.assertRaises(ValueError):
+                self.bridge._sdxl_schedule(Tensor(np.array(invalid,np.float32)))
+        with self.assertRaisesRegex(ValueError,"deterministic"):
+            node.sample("m","p","n",42,2,5,"euler_ancestral","karras",empty,noise=noise)
+
+    def test_latent_output_layout_and_scale(self):
+        raw = np.arange(32*32*4,dtype=np.float32).reshape(32,32,4) / 4096
+        def fake_run(cmd, log, steps):
+            prefix=Path(cmd[6])
+            Image.new("RGB",(256,256)).save(prefix.with_suffix(".png"))
+            prefix.with_suffix(".json").write_text('{"steps":2}')
+            raw.astype("<f4").tofile(prefix.with_name(prefix.name+"-latent.f32"))
+        with patch.object(self.bridge,"_engine",return_value=(Path("/bin/engine"),Path("/tokenizer"))), patch.object(self.bridge,"_run",side_effect=fake_run), patch.object(self.bridge.torch,"from_numpy",side_effect=lambda x: x if x.ndim==4 else types.SimpleNamespace(unsqueeze=lambda axis:np.expand_dims(x,axis))):
+            image, metrics, latent=self.bridge.IllustriousMetalGenerate().generate("m","p","n",256,256,42,2,5,"euler","normal",return_latent=True)
+        np.testing.assert_array_equal(latent["samples"],raw.transpose(2,0,1)[None]/np.float32(0.13025))
+
+    def test_batch_manifest_noise_and_outputs(self):
+        noise = np.arange(2*32*32*4,dtype=np.float32).reshape(2,32,32,4)
+        def fake_run(cmd, log, steps, count):
+            self.assertEqual(cmd[1],"render-batch")
+            self.assertEqual(count,2)
+            self.assertIn("--reuse-text",cmd)
+            jobs=json.loads(Path(cmd[3]).read_text())
+            self.assertEqual([j["seed"] for j in jobs],[42,43])
+            for i,job in enumerate(jobs):
+                np.testing.assert_array_equal(np.fromfile(job["initial_noise"],dtype="<f4"),noise[i].ravel())
+                prefix=Path(job["prefix"])
+                Image.new("RGB",(256,256),(i,0,0)).save(prefix.with_suffix(".png"))
+                prefix.with_suffix(".json").write_text(json.dumps({"seed":job["seed"]}))
+                noise[i].astype("<f4").tofile(prefix.with_name(prefix.name+"-latent.f32"))
+        with patch.object(self.bridge,"_engine",return_value=(Path("/bin/engine"),Path("/tokenizer"))), patch.object(self.bridge,"_run",side_effect=fake_run), patch.object(self.bridge.torch,"from_numpy",side_effect=lambda x:x):
+            images,metrics,latent=self.bridge._batch_generate("m","p","n",256,256,42,2,5,"euler","normal",None,2,noise,None)
+        self.assertEqual(images.shape,(2,256,256,3))
+        self.assertEqual([r["seed"] for r in json.loads(metrics)],[42,43])
+        np.testing.assert_array_equal(latent["samples"],noise.transpose(0,3,1,2)/np.float32(0.13025))
+
     def test_workflow_matches_inputs(self):
         api = json.loads((ROOT / "workflows/generate-api.json").read_text())
         required = self.bridge.IllustriousMetalGenerate.INPUT_TYPES()["required"]
@@ -118,6 +180,11 @@ class BridgeTests(unittest.TestCase):
         ui = json.loads((ROOT / "workflows/generate.json").read_text())
         self.assertEqual(ui["nodes"][0]["type"], api["1"]["class_type"])
         self.assertEqual(ui["links"][0][-1], "IMAGE")
+        sample = json.loads((ROOT / "workflows/sample-api.json").read_text())
+        required = self.bridge.IllustriousMetalSample.INPUT_TYPES()["required"]
+        self.assertTrue(set(required) <= set(sample["4"]["inputs"]))
+        self.assertEqual(sample["4"]["inputs"]["noise"], ["2",0])
+        self.assertEqual(sample["4"]["inputs"]["sigmas"], ["3",0])
         dual = json.loads((ROOT / "workflows/generate-loras-api.json").read_text())
         self.assertEqual(dual["1"]["inputs"]["loras"], ["4",0])
         self.assertEqual(dual["4"]["inputs"]["previous"], ["3",0])

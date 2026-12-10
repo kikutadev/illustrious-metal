@@ -123,7 +123,7 @@ pub fn run(
         None
     };
     let init_latent = request.init_latent.as_deref();
-    let clean = if let Some(ref rgb) = original {
+    let clean = if original.is_some() || init_latent.is_some() {
         let latent = if let Some(path) = init_latent {
             let src = raw(path)?;
             ensure!(
@@ -142,7 +142,7 @@ pub fn run(
                 src
             }
         } else {
-            model.encode_mean(rgb, h, w)?
+            model.encode_mean(original.as_ref().context("init image")?, h, w)?
         };
         model.weights.clear_weights();
         model.g.clear_scratch()?;
@@ -201,10 +201,17 @@ pub fn run(
         );
     }
     let mut x: Vec<f32> = if let Some(ref clean) = clean {
+        // ComfyUI EPS full-denoise convention for standalone latent input;
+        // preserve the original image-edit convention and partial schedules.
+        let noise_scale = if init.is_none() && sigmas[0] >= 14.61464 * 0.999 {
+            (1. + sigmas[0] * sigmas[0]).sqrt()
+        } else {
+            sigmas[0]
+        };
         clean
             .iter()
             .zip(&noise)
-            .map(|(v, z)| v + z * sigmas[0])
+            .map(|(v, z)| v + z * noise_scale)
             .collect()
     } else {
         noise
@@ -228,7 +235,7 @@ pub fn run(
         .transpose()?;
     emit(RenderEvent::InitialNoise(&noise))?;
     let mut step_seconds = Vec::new();
-    let mut r = json!({"checkpoint":checkpoint,"size":[w,h],"steps":steps,"requested_steps":requested_steps,"img2img":init.is_some(),"mask":mask_path,"mask_mode":if mask.is_some(){Some("latent pin + pixel composite")}else{None},"strength":if init.is_some(){Some(strength)}else{None},"vae_encode_seconds":encode_seconds,"text_peak_bytes":text_peak,"clip_chunks":chunks,"context_tokens":chunks*77,"vae_encode_peak_bytes":encode_peak,"scratch_reuse":model.g.reuse_scratch,"cfg":cfg,"cfg_end":cfg_end,"seed":seed,"prompt":prompt,"negative_prompt":negative,"text_seconds_including_load":text_time,"sampler":sampler.name(),"scheduler":if schedule_path.is_some(){"explicit"}else{scheduler.name()},"schedule_path":schedule_path,"sigmas":sigmas,"timesteps":times,"status":"running"});
+    let mut r = json!({"checkpoint":checkpoint,"size":[w,h],"steps":steps,"requested_steps":requested_steps,"img2img":clean.is_some(),"mask":mask_path,"mask_mode":if mask.is_some(){Some("latent pin + pixel composite")}else{None},"strength":if clean.is_some(){Some(strength)}else{None},"vae_encode_seconds":encode_seconds,"text_peak_bytes":text_peak,"clip_chunks":chunks,"context_tokens":chunks*77,"vae_encode_peak_bytes":encode_peak,"scratch_reuse":model.g.reuse_scratch,"cfg":cfg,"cfg_end":cfg_end,"seed":seed,"prompt":prompt,"negative_prompt":negative,"text_seconds_including_load":text_time,"sampler":sampler.name(),"scheduler":if schedule_path.is_some(){"explicit"}else{scheduler.name()},"schedule_path":schedule_path,"sigmas":sigmas,"timesteps":times,"status":"running"});
     crate::metrics::add_config(&mut r, model);
     r["loras"] = model.weights.lora_report.clone();
     r["text_cache_hit"] = json!(text_cache_hit);

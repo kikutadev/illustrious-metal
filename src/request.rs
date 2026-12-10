@@ -14,6 +14,7 @@ pub(crate) struct RenderJob {
     pub height: usize,
     pub prefix: String,
     pub seed: Option<u64>,
+    pub initial_noise: Option<String>,
 }
 impl RenderJob {
     pub(crate) fn single(a: &[String]) -> Result<Self> {
@@ -27,6 +28,7 @@ impl RenderJob {
             height: a[5].parse()?,
             prefix: a[6].clone(),
             seed: None,
+            initial_noise: None,
         })
     }
 }
@@ -37,26 +39,62 @@ pub(crate) fn parse_render_jobs(source: &str) -> Result<Vec<RenderJob>> {
         .context("batch jobs must be a JSON array")?;
     ensure!((1..=100).contains(&entries.len()), "batch jobs 1..100");
     let mut seen = std::collections::HashSet::new();
-    entries.iter().map(|entry| {
-        let obj = entry.as_object().context("batch job must be an object")?;
-        ensure!(obj.keys().all(|k| ["profile","width","height","prefix","seed"].contains(&k.as_str())), "unknown batch job field");
-        let string = |key: &str| -> Result<String> {
-            let v = obj.get(key).and_then(|v| v.as_str()).with_context(|| format!("batch job {key}"))?;
-            ensure!(!v.is_empty() && !v.starts_with("--"), "invalid batch job {key}");
-            Ok(v.to_owned())
-        };
-        let dimension = |key: &str| -> Result<usize> {
-            let v = obj.get(key).and_then(|v| v.as_u64()).with_context(|| format!("batch job {key}"))?;
-            ensure!((256..=2048).contains(&v) && v % 32 == 0, "batch job dimensions");
-            Ok(v as usize)
-        };
-        let prefix = string("prefix")?;
-        ensure!(seen.insert(prefix.clone()), "duplicate batch prefix");
-        Ok(RenderJob {
-            profile: string("profile")?, width: dimension("width")?, height: dimension("height")?, prefix,
-            seed: obj.get("seed").map(|v| v.as_u64().context("batch seed must be u64")).transpose()?,
+    entries
+        .iter()
+        .map(|entry| {
+            let obj = entry.as_object().context("batch job must be an object")?;
+            ensure!(
+                obj.keys().all(|k| [
+                    "profile",
+                    "width",
+                    "height",
+                    "prefix",
+                    "seed",
+                    "initial_noise"
+                ]
+                .contains(&k.as_str())),
+                "unknown batch job field"
+            );
+            let string = |key: &str| -> Result<String> {
+                let v = obj
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .with_context(|| format!("batch job {key}"))?;
+                ensure!(
+                    !v.is_empty() && !v.starts_with("--"),
+                    "invalid batch job {key}"
+                );
+                Ok(v.to_owned())
+            };
+            let dimension = |key: &str| -> Result<usize> {
+                let v = obj
+                    .get(key)
+                    .and_then(|v| v.as_u64())
+                    .with_context(|| format!("batch job {key}"))?;
+                ensure!(
+                    (256..=2048).contains(&v) && v % 32 == 0,
+                    "batch job dimensions"
+                );
+                Ok(v as usize)
+            };
+            let prefix = string("prefix")?;
+            ensure!(seen.insert(prefix.clone()), "duplicate batch prefix");
+            Ok(RenderJob {
+                profile: string("profile")?,
+                width: dimension("width")?,
+                height: dimension("height")?,
+                prefix,
+                seed: obj
+                    .get("seed")
+                    .map(|v| v.as_u64().context("batch seed must be u64"))
+                    .transpose()?,
+                initial_noise: obj
+                    .get("initial_noise")
+                    .map(|_| string("initial_noise"))
+                    .transpose()?,
+            })
         })
-    }).collect()
+        .collect()
 }
 
 pub(crate) fn validate_dimensions(w: usize, h: usize) -> Result<()> {
@@ -168,8 +206,8 @@ impl RenderRequest {
             .transpose()?
             .unwrap_or(0.55);
         ensure!(
-            init.is_some() || a.get("--strength").is_none(),
-            "strength requires init-image"
+            init.is_some() || init_latent.is_some() || a.get("--strength").is_none(),
+            "strength requires init-image or init-latent"
         );
         let list = |key: &str| -> Result<Vec<usize>> {
             a.get(key)
@@ -199,7 +237,10 @@ impl RenderRequest {
             width: w,
             height: h,
             steps,
-            initial_noise: a.get("--initial-noise").map(str::to_owned),
+            initial_noise: job
+                .initial_noise
+                .clone()
+                .or_else(|| a.get("--initial-noise").map(str::to_owned)),
             ancestral_noise: a.get("--ancestral-noise").map(str::to_owned),
             region,
             seed,
@@ -236,13 +277,16 @@ impl RenderRequest {
         ensure!(!self.tokenizer.is_empty(), "tokenizer directory required");
         let (cfg, cfg_end) = (self.cfg, self.cfg_end);
         let init = &self.init;
+        let editing = init.is_some() || self.init_latent.is_some();
         ensure!(
             self.mask_path.is_none() || init.is_some(),
             "mask requires init-image"
         );
         ensure!(
-            self.init_latent.is_none() || init.is_some(),
-            "init-latent requires init-image"
+            self.init_latent.is_none()
+                || init.is_some()
+                || (self.schedule_path.is_some() && self.strength == 1.),
+            "latent-only edit requires explicit schedule and strength 1"
         );
         ensure!(
             self.strength.is_finite() && self.strength > 0. && self.strength <= 1.,
@@ -268,7 +312,7 @@ impl RenderRequest {
         } else {
             self.scheduler.schedule(self.steps)
         };
-        let steps = if init.is_some() {
+        let steps = if editing {
             ((self.steps as f32 * self.strength).floor() as usize).clamp(1, self.steps)
         } else {
             self.steps
@@ -298,7 +342,7 @@ impl RenderRequest {
                     && cfg == cfg_end
                     && cfg > 1.
                     && cache_interval == 1
-                    && init.is_none()),
+                    && !editing),
             "cfg-skip needs fixed CFG batch, txt2img, no deep cache"
         );
         ensure!(
@@ -313,7 +357,7 @@ impl RenderRequest {
                     && cfg > 1.
                     && cache_interval == 1
                     && cfg_skip.is_empty()
-                    && init.is_none()),
+                    && !editing),
             "spatial reuse requires fixed CFG batch, txt2img, no other caches"
         );
         ensure!(
@@ -331,7 +375,7 @@ impl RenderRequest {
                     && cache_interval == 1
                     && cfg_skip.is_empty()
                     && spatial_steps.is_empty()
-                    && init.is_none()
+                    && !editing
                     && options.ffn.ffn_down_k == 32),
             "FFN reuse requires fixed CFG batch, txt2img, K32, no other approximation caches"
         );
@@ -354,7 +398,7 @@ impl RenderRequest {
                 || (options.ffn.ff_half
                     && options.ffn.ffn_fused
                     && options.inference.cfg_batch
-                    && init.is_none()
+                    && !editing
                     && cache_interval == 1
                     && spatial_steps.is_empty()
                     && ffn_steps.is_empty()
@@ -372,7 +416,7 @@ impl RenderRequest {
             "latent-checkpoint-every 0..1000"
         );
         ensure!(
-            !self.gpu_sampling || (init.is_none() && cfg_skip.is_empty() && !fast_math),
+            !self.gpu_sampling || (!editing && cfg_skip.is_empty() && !fast_math),
             "gpu-sampler requires txt2img, no CFG skip and no fast-math"
         );
         self.sigmas = sigmas;
@@ -398,6 +442,7 @@ mod tests {
             height: 1536,
             prefix: "out".into(),
             seed: None,
+            initial_noise: None,
         };
         RenderRequest::from_profile(
             &job,
@@ -455,9 +500,10 @@ mod tests {
     }
     #[test]
     fn batch_jobs_are_validated() {
-        let src = r#"[{"profile":"p.json","width":1024,"height":1536,"prefix":"out/a","seed":7}]"#;
+        let src = r#"[{"profile":"p.json","width":1024,"height":1536,"prefix":"out/a","seed":7,"initial_noise":"noise.f32"}]"#;
         let jobs = parse_render_jobs(src).unwrap();
         assert_eq!(jobs[0].seed, Some(7));
+        assert_eq!(jobs[0].initial_noise.as_deref(), Some("noise.f32"));
         assert!(parse_render_jobs(&src.replace("1536", "1537")).is_err());
         assert!(parse_render_jobs(&format!(
             "[{},{}]",

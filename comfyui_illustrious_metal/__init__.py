@@ -44,16 +44,17 @@ def _command(binary, tokenizer, checkpoint, profile, prefix, width, height,
     return cmd
 
 
-def _run(cmd, log, steps=None):
+def _run(cmd, log, steps=None, count=1):
     # Redirect both streams to a file so verbose native diagnostics cannot deadlock.
     # The renderer is an ordinary child process; cancellation never kills ComfyUI.
     with log.open("wb") as stream:
         child = subprocess.Popen(cmd, stdout=stream, stderr=subprocess.STDOUT)
-        progress = ProgressBar(steps) if steps is not None else None
+        progress = ProgressBar(steps * count) if steps is not None else None
+        completed = 0
         offset = 0
         pending = b""
         def update():
-            nonlocal offset, pending
+            nonlocal offset, pending, completed
             if progress is None:
                 return
             with log.open("rb") as reader:
@@ -65,7 +66,10 @@ def _run(cmd, log, steps=None):
             for line in lines:
                 match = re.match(rb"step (\d+)/(\d+) ", line)
                 if match:
-                    progress.update_absolute(int(match[1]), int(match[2]))
+                    step, total = int(match[1]), int(match[2])
+                    progress.update_absolute(completed + step, total * count)
+                    if step == total:
+                        completed += total
         try:
             while True:
                 update()
@@ -161,7 +165,8 @@ class IllustriousMetalGenerate:
         return tuple(_signature(p) for p in (folder_paths.get_full_path_or_raise("checkpoints", checkpoint), binary, tokenizer / "vocab.json", tokenizer / "merges.txt"))
 
     def generate(self, checkpoint, positive, negative, width, height, seed, steps,
-                 cfg, sampler, scheduler, loras=None, init_image=None, mask=None, denoise=1.0):
+                 cfg, sampler, scheduler, loras=None, init_image=None, mask=None, denoise=1.0,
+                 noise_array=None, explicit_schedule=None, return_latent=False, clean_latent=None):
         binary, tokenizer = _engine()
         checkpoint = folder_paths.get_full_path_or_raise("checkpoints", checkpoint)
         # Release unused Comfy model caches before a separate Metal process allocates.
@@ -187,6 +192,18 @@ class IllustriousMetalGenerate:
                     cmd.extend(["--mask", str(mask_path)])
             elif mask is not None:
                 raise ValueError("Mask requires an input image")
+            if noise_array is not None:
+                noise_path = root / "noise.f32"
+                noise_array.astype("<f4").tofile(noise_path)
+                cmd.extend(["--initial-noise", str(noise_path)])
+            if clean_latent is not None:
+                clean_path = root / "clean.f32"
+                clean_latent.astype("<f4").tofile(clean_path)
+                cmd.extend(["--init-latent", str(clean_path), "--strength", "1"])
+            if explicit_schedule is not None:
+                schedule_path = root / "schedule.json"
+                schedule_path.write_text(json.dumps(explicit_schedule), encoding="utf-8")
+                cmd.extend(["--schedule", str(schedule_path)])
             _run(cmd, root / "render.log", steps)
             with Image.open(prefix.with_suffix(".png")) as image:
                 if image.size != (width, height):
@@ -194,7 +211,129 @@ class IllustriousMetalGenerate:
                 rgb = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
             metrics = prefix.with_suffix(".json").read_text(encoding="utf-8")
             # ComfyUI IMAGE is a CPU float32 tensor of shape [B,H,W,C].
-            return (torch.from_numpy(rgb).unsqueeze(0), metrics)
+            result = (torch.from_numpy(rgb).unsqueeze(0), metrics)
+            if return_latent:
+                raw = np.fromfile(root / "render-latent.f32", dtype="<f4")
+                if raw.size != (width // 8) * (height // 8) * 4 or not np.isfinite(raw).all():
+                    raise RuntimeError("Invalid native latent")
+                samples = np.ascontiguousarray(raw.reshape(height // 8, width // 8, 4).transpose(2, 0, 1)[None] / np.float32(0.13025))
+                return (*result, {"samples": torch.from_numpy(samples)})
+            return result
+
+
+def _array(tensor):
+    return tensor.detach().cpu().float().numpy()
+
+
+def _sdxl_schedule(sigmas):
+    s = _array(sigmas)
+    if s.ndim != 1 or not 3 <= s.size <= 101 or not np.isfinite(s).all():
+        raise ValueError("Expected a finite 1-D SIGMAS tensor with 2–100 steps")
+    if s[-1] != 0 or not (s[:-1] > s[1:]).all():
+        raise ValueError("SIGMAS must strictly decrease to zero")
+    betas = np.linspace(np.sqrt(0.00085), np.sqrt(0.012), 1000, dtype=np.float64)**2
+    alpha = np.cumprod(1 - betas)
+    train = np.sqrt((1 - alpha) / alpha).astype(np.float32)
+    if s[0] > train[-1] * 1.001 or s[-2] < train[0] * 0.999:
+        raise ValueError("SIGMAS outside the standard SDXL training range")
+    times = np.abs(np.log(train[:, None]) - np.log(s[None, :-1])).argmin(axis=0)
+    return {"sigmas": s.tolist(), "timesteps": times.tolist()}
+
+
+def _batch_generate(checkpoint, positive, negative, width, height, seed, steps,
+                    cfg, sampler, scheduler, loras, count, noise_array, schedule):
+    binary, tokenizer = _engine()
+    checkpoint = folder_paths.get_full_path_or_raise("checkpoints", checkpoint)
+    model_management.unload_all_models()
+    model_management.soft_empty_cache()
+    with tempfile.TemporaryDirectory(prefix="illustrious-metal-batch-") as tmp:
+        root = Path(tmp)
+        profile = root / "profile.json"
+        profile.write_text(json.dumps({"prompt":positive,"negative_prompt":negative}), encoding="utf-8")
+        jobs = []
+        for i in range(count):
+            prefix = root / f"render-{i}"
+            job = dict(profile=str(profile),width=width,height=height,prefix=str(prefix),seed=(seed+i) % (2**64))
+            if noise_array is not None:
+                path = root / f"noise-{i}.f32"
+                noise_array[i].astype("<f4").tofile(path)
+                job["initial_noise"] = str(path)
+            jobs.append(job)
+        manifest = root / "jobs.json"
+        manifest.write_text(json.dumps(jobs),encoding="utf-8")
+        single = _command(binary,tokenizer,checkpoint,profile,root/"unused",width,height,seed,steps,cfg,sampler,scheduler,loras or ())
+        cmd = [str(binary),"render-batch",str(checkpoint),str(manifest),*single[7:],"--reuse-text"]
+        if schedule is not None:
+            p = root / "schedule.json"
+            p.write_text(json.dumps(schedule),encoding="utf-8")
+            cmd.extend(["--schedule",str(p)])
+        _run(cmd,root/"render.log",steps,count)
+        images, latents, metrics = [], [], []
+        for job in jobs:
+            prefix = Path(job["prefix"])
+            with Image.open(prefix.with_suffix(".png")) as image:
+                if image.size != (width,height):
+                    raise RuntimeError("Invalid batch image dimensions")
+                images.append(np.asarray(image.convert("RGB"),dtype=np.float32)/255)
+            raw = np.fromfile(prefix.with_name(prefix.name+"-latent.f32"),dtype="<f4")
+            if raw.size != width//8 * (height//8) * 4 or not np.isfinite(raw).all():
+                raise RuntimeError("Invalid batch latent")
+            latents.append(raw.reshape(height//8,width//8,4).transpose(2,0,1)/np.float32(0.13025))
+            metrics.append(json.loads(prefix.with_suffix(".json").read_text()))
+        return (torch.from_numpy(np.stack(images)),json.dumps(metrics),{"samples":torch.from_numpy(np.ascontiguousarray(np.stack(latents)))})
+
+
+class IllustriousMetalSample(IllustriousMetalGenerate):
+    @classmethod
+    def INPUT_TYPES(cls):
+        inputs = super().INPUT_TYPES()
+        required = inputs["required"]
+        required.pop("width")
+        required.pop("height")
+        required["latent_image"] = ("LATENT",)
+        inputs["optional"]["noise"] = ("NOISE",)
+        inputs["optional"]["sigmas"] = ("SIGMAS",)
+        return inputs
+
+    RETURN_TYPES = ("IMAGE", "STRING", "LATENT")
+    RETURN_NAMES = ("image", "metrics_json", "latent")
+    FUNCTION = "sample"
+
+    def sample(self, checkpoint, positive, negative, seed, steps, cfg, sampler,
+               scheduler, latent_image, loras=None, noise=None, sigmas=None):
+        samples = _array(latent_image["samples"])
+        if samples.ndim != 4 or samples.shape[1] != 4 or not 1 <= samples.shape[0] <= 16:
+            raise ValueError("Expected SDXL LATENT [B,4,H,W] with batch size 1–16")
+        if "noise_mask" in latent_image or not np.isfinite(samples).all():
+            raise ValueError("Expected a finite, unmasked LATENT")
+        nonempty = np.any(samples != 0)
+        height, width = samples.shape[2] * 8, samples.shape[3] * 8
+        if min(width,height) < 256 or max(width,height) > 2048 or width % 32 or height % 32:
+            raise ValueError("Expected dimensions 256–2048 divisible by 32")
+        noise_array = None
+        if noise is not None:
+            if sampler == "euler_ancestral":
+                raise ValueError("External NOISE currently requires a deterministic sampler")
+            n = _array(noise.generate_noise(latent_image))
+            if n.shape != samples.shape or not np.isfinite(n).all():
+                raise ValueError("NOISE must match LATENT shape and be finite")
+            noise_array = np.ascontiguousarray(n.transpose(0,2,3,1))
+        schedule = None
+        if sigmas is not None:
+            schedule = _sdxl_schedule(sigmas)
+            steps = len(schedule["timesteps"])
+        if nonempty and schedule is None:
+            raise ValueError("Nonempty LATENT requires explicit SIGMAS")
+        clean = None
+        if nonempty or (schedule is not None and schedule["sigmas"][0] < 14.61464 * 0.999):
+            clean = np.ascontiguousarray(samples.transpose(0,2,3,1) * np.float32(0.13025))
+        if samples.shape[0] > 1:
+            if clean is not None:
+                raise ValueError("Batch sampling currently requires empty LATENT and full denoise")
+            return _batch_generate(checkpoint,positive,negative,width,height,seed,steps,cfg,sampler,scheduler,loras,samples.shape[0],noise_array,schedule)
+        return self.generate(checkpoint, positive, negative, width, height, seed,
+                             steps, cfg, sampler, scheduler, loras,
+                             noise_array=noise_array, explicit_schedule=schedule, return_latent=True, clean_latent=clean)
 
 
 class IllustriousMetalEdit(IllustriousMetalGenerate):
@@ -227,9 +366,11 @@ NODE_CLASS_MAPPINGS = {
     "IllustriousMetalLoRA": IllustriousMetalLoRA,
     "IllustriousMetalGenerate": IllustriousMetalGenerate,
     "IllustriousMetalEdit": IllustriousMetalEdit,
+    "IllustriousMetalSample": IllustriousMetalSample,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "IllustriousMetalLoRA": "Illustrious Metal LoRA",
     "IllustriousMetalGenerate": "Illustrious Metal Generate",
     "IllustriousMetalEdit": "Illustrious Metal Edit",
+    "IllustriousMetalSample": "Illustrious Metal Sample",
 }
