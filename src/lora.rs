@@ -369,7 +369,7 @@ pub(crate) fn fold_adapters(
                     r,
                     s,
                 )
-            })?;
+            }).with_context(|| format!("fold adapter {path}, target {key}, shape {o}x{i}, rank {r}"))?;
             overlay.entry(key).or_insert_with(|| full.data().to_vec())[range]
                 .copy_from_slice(&merged);
         }

@@ -15,7 +15,7 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 
 - Experimental ComfyUI generation/LoRA nodes and workflow examples implemented; four Python bridge tests pass with stubs. Real ComfyUI execution is not yet verified.
 - `inspect-lora CHECKPOINT ADAPTER [STRENGTH]` checks mapping, shapes, dtypes and alpha without GPU allocation. WAI v17 + [Detail Tweaker XL](https://civitai.com/models/122359?modelVersionId=135867) (`add-detail-xl.safetensors`, SHA256 `0d9bd1b873a7863e128b4672e3e245838858f71469a3cec58123c16c06f83bd7`, [download mirror revision](https://huggingface.co/LarryAIDraw/add-detail-xl/tree/2f6f1f54189cf71abd1870c6ed8ee35903446218)): all 2958 adapter tensors mapped to 986 rank-16 targets (722 U-Net, 72 CLIP-L, 192 CLIP-G). This is a structural preflight, not an image-quality or GPU-render result.
-- Initial original portrait recipe: `examples/gallery-portrait.json`, WAI v17 FP16, 1024×1280, DPM++ 2M Karras, 12 steps, CFG 6, seed 607312; baseline and adapter scale 0.5. Use the stream and VAE flags from README. Visual comparison and public image gallery remain release gates.
+- Initial original portrait recipe: `examples/gallery-portrait.json`, WAI v17 FP16, 1024×1280, DPM++ 2M Karras, 12 steps, CFG 6, seed 607312; baseline and adapter scale 0.5. Use the stream and VAE flags from README. The no-LoRA baseline rendered in 39.494 s with 3,132,686,336 B sampled Metal peak. The real adapter render failed before diffusion with `nonfinite merged weight`; investigate before claiming support. [Initial gallery and visual review](../gallery/README.md). Matched LoRA images and a curated gallery remain release gates.
 
 ## Native LoRA
 
