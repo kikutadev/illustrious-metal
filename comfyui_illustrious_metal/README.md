@@ -13,7 +13,7 @@ The custom nodes invoke the standalone Rust/Metal renderer. They do not run SDXL
 
    The package finds the executable and tokenizer relative to the real repository directory. If copying instead of linking, set the environment variables `ILLUSTRIOUS_METAL_BIN` and `ILLUSTRIOUS_METAL_TOKENIZER` to absolute paths before starting ComfyUI.
 3. Put your FP16 SDXL checkpoint in ComfyUI's `models/checkpoints` and compatible SDXL LoRAs in `models/loras` (or the corresponding configured extra model folders). Check model-specific license terms.
-4. Restart ComfyUI. Load [generate.json](workflows/generate.json) into the workflow editor, select your actual checkpoint filename, and queue a generation. [generate-api.json](workflows/generate-api.json) is the API-format equivalent for use with `/prompt`. For two LoRAs, import [generate-loras.json](workflows/generate-loras.json) ([API graph](workflows/generate-loras-api.json)) and select your downloaded files. See the roadmap for adapter validation. See the [reviewed gallery](../gallery/README.md) for illustration examples.
+4. Restart ComfyUI. Load [generate.json](workflows/generate.json) into the workflow editor, select your actual checkpoint filename, and queue a generation. [generate-api.json](workflows/generate-api.json) is the API-format equivalent for use with `/prompt`. For two LoRAs, import [generate-loras.json](workflows/generate-loras.json) ([API graph](workflows/generate-loras-api.json)) and select your downloaded files. See the roadmap for adapter validation. See the [gallery](../gallery/README.md) for publication status.
 
 ## LoRA
 
