@@ -139,7 +139,7 @@ impl<'a> WeightStore<'a> {
             options,
         })
     }
-    pub(crate) fn apply_loras(&mut self, specs: &[(String, f32)]) -> Result<()> {
+    pub(crate) fn apply_loras(&mut self, specs: &[(String, f32, f32)]) -> Result<()> {
         let (overlay, report) = crate::lora::fold_adapters(&self.g, &self.st, specs)?;
         self.adapter_overlay = Some(overlay);
         self.lora_report = report;

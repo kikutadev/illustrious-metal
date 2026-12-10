@@ -11,7 +11,7 @@ use std::time::Instant;
 pub(super) fn run() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     if a.len() <= 3 && a.last().is_some_and(|x| x == "--help" || x == "-h") {
-        println!("Illustrious Metal — local SDXL inference on Apple Silicon\n\nCommands:\n  render CHECKPOINT PROFILE WIDTH HEIGHT OUTPUT_PREFIX --tokenizer DIR\n  render-batch CHECKPOINT JOBS.json --tokenizer DIR\n  encode CHECKPOINT INPUT.png WIDTH HEIGHT OUTPUT_PREFIX\n  merge-lora BASE ADAPTER OUTPUT STRENGTH\n  inspect-lora BASE ADAPTER [STRENGTH]\n\nGeneration: --preset stream|resident --steps N --sampler euler|euler_ancestral|dpmpp_2m --scheduler normal|karras|ays|trailing --cfg N --seed N --prompt TEXT --negative TEXT\nLoRA: repeat --lora FILE --lora-scale N (default 1)\nEditing: --init-image PNG --init-latent F32 --strength N --mask PNG --region x,y,w,h\nBatch: --keep-weights --reuse-text\nAdvanced kernel and experimental controls: --help-kernels");
+        println!("Illustrious Metal — local SDXL inference on Apple Silicon\n\nCommands:\n  render CHECKPOINT PROFILE WIDTH HEIGHT OUTPUT_PREFIX --tokenizer DIR\n  render-batch CHECKPOINT JOBS.json --tokenizer DIR\n  encode CHECKPOINT INPUT.png WIDTH HEIGHT OUTPUT_PREFIX\n  merge-lora BASE ADAPTER OUTPUT STRENGTH\n  inspect-lora BASE ADAPTER [STRENGTH]\n\nGeneration: --preset stream|resident --steps N --sampler euler|euler_ancestral|dpmpp_2m --scheduler normal|karras|ays|trailing --cfg N --seed N --prompt TEXT --negative TEXT\nLoRA: repeat --lora FILE --lora-scale N (default 1) --lora-clip-scale N (defaults to model scale)\nEditing: --init-image PNG --init-latent F32 --strength N --mask PNG --region x,y,w,h\nBatch: --keep-weights --reuse-text\\nLatent output: --latent-only (skip VAE decode and PNG output)\nAdvanced kernel and experimental controls: --help-kernels");
 
         println!("Diagnostics and benchmarks: microbench, clip, conv, unet, vae");
         return Ok(());
@@ -21,7 +21,10 @@ pub(super) fn run() -> Result<()> {
         return Ok(());
     }
     if a.get(1).map(String::as_str) == Some("inspect-lora") {
-        ensure!(a.len() == 4 || a.len() == 5, "inspect-lora BASE ADAPTER [STRENGTH]");
+        ensure!(
+            a.len() == 4 || a.len() == 5,
+            "inspect-lora BASE ADAPTER [STRENGTH]"
+        );
         let strength = a.get(4).map(|x| x.parse()).transpose()?.unwrap_or(1.0);
         let report = crate::lora::inspect_lora(&a[2], &a[3], strength)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -60,6 +63,10 @@ pub(super) fn run() -> Result<()> {
     ensure!(
         args.loras.is_empty() || mode == "render",
         "LoRA requires render or render-batch"
+    );
+    ensure!(
+        !args.has("--latent-only") || mode == "render",
+        "latent-only requires render or render-batch"
     );
     let jobs = if is_batch {
         parse_render_jobs(&fs::read_to_string(&a[3])?)?

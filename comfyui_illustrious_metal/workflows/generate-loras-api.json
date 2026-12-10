@@ -32,7 +32,8 @@
     "class_type": "IllustriousMetalLoRA",
     "inputs": {
       "lora_name": "smooth-booster-v3.safetensors",
-      "strength": 0.5
+      "strength": 0.5,
+      "strength_clip": 0.5
     }
   },
   "4": {
@@ -40,6 +41,7 @@
     "inputs": {
       "lora_name": "facelightup-xl-v20.safetensors",
       "strength": 0.5,
+      "strength_clip": 0.5,
       "previous": [
         "3",
         0

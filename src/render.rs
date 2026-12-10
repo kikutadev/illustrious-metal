@@ -549,10 +549,16 @@ pub fn run(
     model.g.clear_scratch()?;
     model.g.begin_phase()?;
     let t = Instant::now();
-    let unscaled: Vec<f32> = x.iter().map(|x| x / 0.13025).collect();
-    let image = model.decode(model.from_vec(&unscaled, h / 8, w / 8, 4)?)?;
-    let image = model.g.read_tensor(&image)?;
-    ensure!(image.iter().all(|v| v.is_finite()), "nonfinite image");
+    let image = if request.latent_only {
+        Vec::new()
+    } else {
+        let unscaled: Vec<f32> = x.iter().map(|x| x / 0.13025).collect();
+        let image = model.decode(model.from_vec(&unscaled, h / 8, w / 8, 4)?)?;
+        let image = model.g.read_tensor(&image)?;
+        ensure!(image.iter().all(|v| v.is_finite()), "nonfinite image");
+        image
+    };
+    r["latent_only"] = json!(request.latent_only);
     r["vae_wg_up"] = json!(model.options.vae.vae_wg_up);
     r["vae_wg4"] = json!(model.options.vae.vae_wg4);
     r["vae_residual_fused"] = json!(model.options.vae.vae_residual_fused);
@@ -562,9 +568,17 @@ pub fn run(
     r["attn_jmajor"] = json!(model.options.attention.attn_jmajor);
     r["cross_exact"] = json!(model.options.attention.cross_exact);
     r["wg_aligned"] = json!(model.options.conv.wg_aligned);
-    r["vae_seconds"] = json!(t.elapsed().as_secs_f64());
+    r["vae_seconds"] = json!(if request.latent_only {
+        0.
+    } else {
+        t.elapsed().as_secs_f64()
+    });
     r["batch_metrics"] = model.g.batch_metrics();
-    r["vae_decode_peak_bytes"] = json!(model.g.phase_peak_bytes());
+    r["vae_decode_peak_bytes"] = json!(if request.latent_only {
+        0
+    } else {
+        model.g.phase_peak_bytes()
+    });
     let t = Instant::now();
     let mut pix: Vec<u8> = image
         .iter()

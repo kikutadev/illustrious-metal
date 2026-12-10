@@ -37,6 +37,7 @@ const VALUES: &[&str] = &[
     "--mask",
     "--lora",
     "--lora-scale",
+    "--lora-clip-scale",
     "--negative",
     "--pooled",
     "--pooled-negative",
@@ -102,6 +103,7 @@ const SWITCHES: &[&str] = &[
     "--half-skips",
     "--half-spatial-residual",
     "--keep-weights",
+    "--latent-only",
     "--kernel-timing",
     "--kv-cache",
     "--narrow-gemv",
@@ -133,7 +135,7 @@ const STREAM: &str = "--flash --attn-rows 512 --mac-budget 3000000000 --batch-co
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Options {
     entries: HashMap<String, Option<String>>,
-    pub(crate) loras: Vec<(String, Option<f32>)>,
+    pub(crate) loras: Vec<(String, Option<f32>, Option<f32>)>,
 }
 impl Options {
     pub(crate) fn parse(tokens: &[String]) -> Result<Self> {
@@ -145,7 +147,8 @@ impl Options {
                 .split_once('=')
                 .map_or((token.as_str(), None), |(k, v)| (k, Some(v)));
             ensure!(
-                matches!(key, "--lora" | "--lora-scale") || !out.entries.contains_key(key),
+                matches!(key, "--lora" | "--lora-scale" | "--lora-clip-scale")
+                    || !out.entries.contains_key(key),
                 "duplicate option {key}"
             );
             let value = if VALUES.contains(&key) {
@@ -172,13 +175,14 @@ impl Options {
                 "--lora" => {
                     let path = value.unwrap();
                     ensure!(!path.is_empty(), "empty LoRA path");
-                    out.loras.push((path, None));
+                    out.loras.push((path, None, None));
                 }
-                "--lora-scale" => {
-                    let (_, scale) = out
+                "--lora-scale" | "--lora-clip-scale" => {
+                    let (_, model, clip) = out
                         .loras
                         .last_mut()
-                        .context("--lora-scale requires a preceding --lora")?;
+                        .context("LoRA scale requires a preceding --lora")?;
+                    let scale = if key == "--lora-scale" { model } else { clip };
                     ensure!(scale.is_none(), "duplicate LoRA scale");
                     let v: f32 = value.unwrap().parse()?;
                     ensure!(v.is_finite(), "nonfinite LoRA scale");
@@ -255,6 +259,43 @@ mod tests {
             vec!["--seed", "--cfg", "6"],
             vec!["--cfg", "6", "--cfg", "7"],
             vec!["--flash=yes"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+    }
+    #[test]
+    fn independent_lora_scales_are_ordered_and_validated() {
+        let o = parse(&[
+            "--lora",
+            "a",
+            "--lora-scale",
+            "0.5",
+            "--lora-clip-scale",
+            "0",
+            "--lora",
+            "b",
+            "--lora-clip-scale",
+            "-0.25",
+        ])
+        .unwrap();
+        assert_eq!(
+            o.loras,
+            vec![
+                ("a".into(), Some(0.5), Some(0.)),
+                ("b".into(), None, Some(-0.25))
+            ]
+        );
+        for args in [
+            vec!["--lora-clip-scale", "0.5"],
+            vec!["--lora", "a", "--lora-clip-scale", "NaN"],
+            vec![
+                "--lora",
+                "a",
+                "--lora-clip-scale",
+                "0",
+                "--lora-clip-scale",
+                "1",
+            ],
         ] {
             assert!(parse(&args).is_err(), "{args:?}");
         }

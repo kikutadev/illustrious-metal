@@ -10,6 +10,10 @@ use std::{fs, time::Instant};
 impl Image {
     /// Write RGB8 PNG to a caller-selected destination.
     pub fn write_png(&self, writer: impl std::io::Write) -> Result<()> {
+        anyhow::ensure!(
+            self.rgb.len() == self.width * self.height * 3,
+            "RGB image was not decoded"
+        );
         let mut e = png::Encoder::new(writer, self.width as u32, self.height as u32);
         e.set_color(png::ColorType::Rgb);
         e.set_depth(png::BitDepth::Eight);
@@ -53,12 +57,17 @@ impl<'a> FileOutput<'a> {
     pub(crate) fn finish(&self, mut image: Image, start: Instant) -> Result<()> {
         let prefix = self.prefix;
         let t = Instant::now();
-        let f = fs::File::create(format!("{prefix}.png"))?;
-        image.write_png(f)?;
+        let png_bytes = if image.rgb.is_empty() {
+            0
+        } else {
+            let f = fs::File::create(format!("{prefix}.png"))?;
+            image.write_png(f)?;
+            fs::metadata(format!("{prefix}.png"))?.len()
+        };
         let r = &mut image.metrics;
         r["save_seconds"] =
             json!(r["pixel_conversion_seconds"].as_f64().unwrap_or(0.) + t.elapsed().as_secs_f64());
-        r["png_bytes"] = json!(fs::metadata(format!("{prefix}.png"))?.len());
+        r["png_bytes"] = json!(png_bytes);
         r["total_seconds"] = json!(start.elapsed().as_secs_f64());
         r["rss_peak_bytes"] = json!(crate::util::rss());
         r["physical_footprint_lifetime_peak_bytes"] = json!(crate::util::footprint());

@@ -1,0 +1,108 @@
+{
+  "1": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+      "width": 768,
+      "height": 1152,
+      "batch_size": 1
+    }
+  },
+  "2": {
+    "class_type": "RandomNoise",
+    "inputs": {
+      "noise_seed": 607312
+    }
+  },
+  "3": {
+    "class_type": "KarrasScheduler",
+    "inputs": {
+      "steps": 20,
+      "sigma_max": 14.614642,
+      "sigma_min": 0.0291675,
+      "rho": 7
+    }
+  },
+  "4": {
+    "class_type": "IllustriousMetalLatent",
+    "inputs": {
+      "checkpoint": "wai-v17.safetensors",
+      "positive": "masterpiece, best quality, adult woman, silver hair, blue eyes, gentle smile, clean lineart, soft afternoon light",
+      "negative": "worst quality, low quality, bad anatomy, bad hands, watermark, text",
+      "seed": 607312,
+      "steps": 20,
+      "cfg": 6,
+      "sampler": "dpmpp_2m",
+      "scheduler": "karras",
+      "latent_image": [
+        "1",
+        0
+      ],
+      "noise": [
+        "2",
+        0
+      ],
+      "sigmas": [
+        "3",
+        0
+      ]
+    }
+  },
+  "5": {
+    "class_type": "LatentUpscale",
+    "inputs": {
+      "samples": [
+        "4",
+        0
+      ],
+      "upscale_method": "bislerp",
+      "width": 1024,
+      "height": 1536,
+      "crop": "disabled"
+    }
+  },
+  "6": {
+    "class_type": "SplitSigmas",
+    "inputs": {
+      "sigmas": [
+        "3",
+        0
+      ],
+      "step": 10
+    }
+  },
+  "7": {
+    "class_type": "IllustriousMetalSample",
+    "inputs": {
+      "checkpoint": "wai-v17.safetensors",
+      "positive": "masterpiece, best quality, adult woman, silver hair, blue eyes, gentle smile, clean lineart, soft afternoon light",
+      "negative": "worst quality, low quality, bad anatomy, bad hands, watermark, text",
+      "seed": 607312,
+      "steps": 10,
+      "cfg": 6,
+      "sampler": "dpmpp_2m",
+      "scheduler": "karras",
+      "latent_image": [
+        "5",
+        0
+      ],
+      "noise": [
+        "2",
+        0
+      ],
+      "sigmas": [
+        "6",
+        1
+      ]
+    }
+  },
+  "8": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "7",
+        0
+      ],
+      "filename_prefix": "illustrious-refined"
+    }
+  }
+}

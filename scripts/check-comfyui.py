@@ -19,6 +19,8 @@ def main():
     parser.add_argument("adapter", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--extra-adapter", type=Path, action="append", default=[])
+    parser.add_argument("--strength-model", type=float, default=0.5)
+    parser.add_argument("--strength-clip", type=float, default=0.5)
     parser.add_argument("--profile", type=Path, default=ROOT / "examples/gallery-rain.json")
     parser.add_argument("--width", type=int, default=768)
     parser.add_argument("--height", type=int, default=1024)
@@ -28,9 +30,12 @@ def main():
     parser.add_argument("--shared", action="store_true", help="Use shared standard NOISE/SIGMAS/LATENT and compare native and MPS samplers")
     parser.add_argument("--refine", action="store_true", help="Test standard LatentUpscale and partial SIGMAS with a second native sampler")
     parser.add_argument("--batch-count", type=int, default=1, help="Validate native sampling of a standard empty LATENT batch")
+    parser.add_argument("--latent-only", action="store_true", help="Skip the first native decode in the refinement graph")
     parser.add_argument("--refine-width", type=int, default=640)
     parser.add_argument("--refine-height", type=int, default=640)
     args = parser.parse_args()
+    if args.latent_only and (not args.refine or args.edit or args.mps or args.shared or args.batch_count > 1):
+        parser.error("--latent-only requires a standalone --refine test")
     comfy, checkpoint, adapter, output = [p.resolve() for p in (args.comfy,args.checkpoint,args.adapter,args.output)]
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="illustrious-comfy-qa-") as tmp:
@@ -68,7 +73,7 @@ def main():
                 profile = json.loads(args.profile.read_text())
                 graph["1"]["inputs"].update(checkpoint=checkpoint.name,width=args.width,height=args.height,steps=args.steps,seed=391803,cfg=5,positive=profile["prompt"],negative=profile["negative_prompt"])
                 for i, adapter in enumerate(adapters, 3):
-                    inputs = {"lora_name":adapter.name,"strength":0.5}
+                    inputs = {"lora_name":adapter.name,"strength":args.strength_model,"strength_clip":args.strength_clip}
                     if i > 3: inputs["previous"] = [str(i-1),0]
                     graph[str(i)]={"class_type":"IllustriousMetalLoRA","inputs":inputs}
                 graph["1"]["inputs"]["loras"] = [str(len(adapters)+2),0]
@@ -86,7 +91,7 @@ def main():
                             from PIL import Image
                             p = output / images[0]["filename"]
                             with Image.open(p) as im:
-                                assert im.size == (args.width,args.height)
+                                assert im.size == ((args.refine_width,args.refine_height) if args.latent_only else (args.width,args.height))
                             if args.batch_count > 1:
                                 assert len(images)==args.batch_count
                                 from PIL import ImageChops
@@ -123,7 +128,7 @@ def main():
                     })
                     model, clip = ["102",0], ["102",1]
                     for i, adapter in enumerate(adapters, 120):
-                        graph[str(i)] = {"class_type":"LoraLoader","inputs":{"model":model,"clip":clip,"lora_name":adapter.name,"strength_model":0.5,"strength_clip":0.5}}
+                        graph[str(i)] = {"class_type":"LoraLoader","inputs":{"model":model,"clip":clip,"lora_name":adapter.name,"strength_model":args.strength_model,"strength_clip":args.strength_clip}}
                         model, clip = [str(i),0],[str(i),1]
                     graph["108"]["inputs"]["model"] = model
                     graph["109"]["inputs"]["clip"] = clip
@@ -158,11 +163,15 @@ def main():
                         "202":{"class_type":"IllustriousMetalSample","inputs":dict(inputs,latent_image=["200",0],sigmas=["201",1])},
                         "203":{"class_type":"SaveImage","inputs":{"images":["202",0],"filename_prefix":"native-refine"}}
                     })
+                if args.latent_only:
+                    graph["1"]["class_type"]="IllustriousMetalLatent"
+                    graph["200"]["inputs"]["samples"]=["1",0]
+                    graph["2"]["inputs"]=graph.pop("203")["inputs"]
                 native = submit(graph, "native")
                 if args.refine:
                     from PIL import Image
                     history=json.loads((output/"native-history.json").read_text())
-                    refined=output/history["outputs"]["203"]["images"][0]["filename"]
+                    refined=output/history["outputs"]["2" if args.latent_only else "203"]["images"][0]["filename"]
                     with Image.open(refined) as im:
                         assert im.size==(args.refine_width,args.refine_height)
                     print("Standard LatentUpscale and partial schedule refinement succeeded",flush=True)
@@ -203,7 +212,7 @@ def main():
                     }
                     model, clip = ["1",0], ["1",1]
                     for i, adapter in enumerate(adapters, 9):
-                        standard[str(i)] = {"class_type":"LoraLoader","inputs":{"model":model,"clip":clip,"lora_name":adapter.name,"strength_model":0.5,"strength_clip":0.5}}
+                        standard[str(i)] = {"class_type":"LoraLoader","inputs":{"model":model,"clip":clip,"lora_name":adapter.name,"strength_model":args.strength_model,"strength_clip":args.strength_clip}}
                         model, clip = [str(i),0],[str(i),1]
                     standard["7"]["inputs"]["model"] = model
                     standard["4"]["inputs"]["clip"] = clip

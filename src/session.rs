@@ -57,7 +57,7 @@ pub struct SessionConfig {
     pub(crate) weights: WeightOptions,
     pub(crate) gpu: GpuConfig,
     pub(crate) reuse_text: bool,
-    loras: Vec<(String, f32)>,
+    loras: Vec<(String, f32, f32)>,
 }
 impl SessionConfig {
     pub fn new(preset: Preset) -> Result<Self> {
@@ -87,13 +87,22 @@ impl SessionConfig {
         Ok(self)
     }
     /// Attach an adapter for every generation in this session, in insertion order.
-    pub fn with_lora(mut self, path: impl Into<String>, scale: f32) -> Result<Self> {
+    pub fn with_lora(self, path: impl Into<String>, scale: f32) -> Result<Self> {
+        self.with_lora_strengths(path, scale, scale)
+    }
+    /// Attach an adapter with independent U-Net and CLIP strengths.
+    pub fn with_lora_strengths(
+        mut self,
+        path: impl Into<String>,
+        model: f32,
+        clip: f32,
+    ) -> Result<Self> {
         let path = path.into();
         ensure!(
-            !path.is_empty() && scale.is_finite(),
+            !path.is_empty() && model.is_finite() && clip.is_finite(),
             "invalid LoRA specification"
         );
-        self.loras.push((path, scale));
+        self.loras.push((path, model, clip));
         Ok(self)
     }
     pub fn reuse_text(mut self, enabled: bool) -> Self {
@@ -154,7 +163,10 @@ impl SessionConfig {
             loras: args
                 .loras
                 .iter()
-                .map(|(p, s)| (p.clone(), s.unwrap_or(1.0)))
+                .map(|(p, m, c)| {
+                    let model = m.unwrap_or(1.0);
+                    (p.clone(), model, c.unwrap_or(model))
+                })
                 .collect(),
         })
     }
@@ -265,6 +277,7 @@ impl Generation {
             ancestral_noise: None,
             gpu_sampling: self.gpu_sampler,
             checkpoint_every: 0,
+            latent_only: false,
         }
         .validate(options, fast_math)
     }

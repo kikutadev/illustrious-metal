@@ -39,8 +39,10 @@ def _command(binary, tokenizer, checkpoint, profile, prefix, width, height,
            "--seed", str(seed), "--sampler", sampler, "--scheduler", scheduler,
            "--vae-norm-fused", "--vae-residual-fused", "--vae-wg-up", "--vae-wg4",
            "--wg-aligned", "--latent-checkpoint-every", "0"]
-    for path, strength in loras:
+    for path, strength, *clip in loras:
         cmd.extend(["--lora", str(path), "--lora-scale", str(strength)])
+        if clip and clip[0] is not None:
+            cmd.extend(["--lora-clip-scale", str(clip[0])])
     return cmd
 
 
@@ -106,7 +108,8 @@ class IllustriousMetalLoRA:
         return {"required": {
             "lora_name": (_files("loras"),),
             "strength": ("FLOAT", {"default": 0.8, "min": -3.0, "max": 3.0, "step": 0.05}),
-        }, "optional": {"previous": ("ILLUSTRIOUS_METAL_LORAS",)}}
+        }, "optional": {"previous": ("ILLUSTRIOUS_METAL_LORAS",),
+                        "strength_clip": ("FLOAT", {"default": 0.8, "min": -3.0, "max": 3.0, "step": 0.05})}}
 
     RETURN_TYPES = ("ILLUSTRIOUS_METAL_LORAS",)
     FUNCTION = "append"
@@ -116,9 +119,10 @@ class IllustriousMetalLoRA:
     def IS_CHANGED(cls, lora_name, **kwargs):
         return _signature(folder_paths.get_full_path_or_raise("loras", lora_name))
 
-    def append(self, lora_name, strength, previous=None):
+    def append(self, lora_name, strength, previous=None, strength_clip=None):
         path = folder_paths.get_full_path_or_raise("loras", lora_name)
-        return (tuple(previous or ()) + ((path, strength),),)
+        spec = (path, strength) if strength_clip is None else (path, strength, strength_clip)
+        return (tuple(previous or ()) + (spec,),)
 
 
 def _image_png(tensor, path, mask=False):
@@ -166,7 +170,7 @@ class IllustriousMetalGenerate:
 
     def generate(self, checkpoint, positive, negative, width, height, seed, steps,
                  cfg, sampler, scheduler, loras=None, init_image=None, mask=None, denoise=1.0,
-                 noise_array=None, explicit_schedule=None, return_latent=False, clean_latent=None):
+                 noise_array=None, explicit_schedule=None, return_latent=False, clean_latent=None, decode_image=True):
         binary, tokenizer = _engine()
         checkpoint = folder_paths.get_full_path_or_raise("checkpoints", checkpoint)
         # Release unused Comfy model caches before a separate Metal process allocates.
@@ -204,14 +208,21 @@ class IllustriousMetalGenerate:
                 schedule_path = root / "schedule.json"
                 schedule_path.write_text(json.dumps(explicit_schedule), encoding="utf-8")
                 cmd.extend(["--schedule", str(schedule_path)])
+            if not decode_image:
+                if not return_latent:
+                    raise ValueError("Latent-only output requires a LATENT return")
+                cmd.append("--latent-only")
             _run(cmd, root / "render.log", steps)
-            with Image.open(prefix.with_suffix(".png")) as image:
-                if image.size != (width, height):
-                    raise RuntimeError(f"Renderer returned {image.size}, expected {(width, height)}")
-                rgb = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
+            image_tensor = None
+            if decode_image:
+                with Image.open(prefix.with_suffix(".png")) as image:
+                    if image.size != (width, height):
+                        raise RuntimeError(f"Renderer returned {image.size}, expected {(width, height)}")
+                    rgb = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
+                image_tensor = torch.from_numpy(rgb).unsqueeze(0)
             metrics = prefix.with_suffix(".json").read_text(encoding="utf-8")
             # ComfyUI IMAGE is a CPU float32 tensor of shape [B,H,W,C].
-            result = (torch.from_numpy(rgb).unsqueeze(0), metrics)
+            result = (image_tensor, metrics)
             if return_latent:
                 raw = np.fromfile(root / "render-latent.f32", dtype="<f4")
                 if raw.size != (width // 8) * (height // 8) * 4 or not np.isfinite(raw).all():
@@ -241,7 +252,7 @@ def _sdxl_schedule(sigmas):
 
 
 def _batch_generate(checkpoint, positive, negative, width, height, seed, steps,
-                    cfg, sampler, scheduler, loras, count, noise_array, schedule):
+                    cfg, sampler, scheduler, loras, count, noise_array, schedule, decode_image=True):
     binary, tokenizer = _engine()
     checkpoint = folder_paths.get_full_path_or_raise("checkpoints", checkpoint)
     model_management.unload_all_models()
@@ -267,23 +278,28 @@ def _batch_generate(checkpoint, positive, negative, width, height, seed, steps,
             p = root / "schedule.json"
             p.write_text(json.dumps(schedule),encoding="utf-8")
             cmd.extend(["--schedule",str(p)])
+        if not decode_image:
+            cmd.append("--latent-only")
         _run(cmd,root/"render.log",steps,count)
         images, latents, metrics = [], [], []
         for job in jobs:
             prefix = Path(job["prefix"])
-            with Image.open(prefix.with_suffix(".png")) as image:
-                if image.size != (width,height):
-                    raise RuntimeError("Invalid batch image dimensions")
-                images.append(np.asarray(image.convert("RGB"),dtype=np.float32)/255)
+            if decode_image:
+                with Image.open(prefix.with_suffix(".png")) as image:
+                    if image.size != (width,height):
+                        raise RuntimeError("Invalid batch image dimensions")
+                    images.append(np.asarray(image.convert("RGB"),dtype=np.float32)/255)
             raw = np.fromfile(prefix.with_name(prefix.name+"-latent.f32"),dtype="<f4")
             if raw.size != width//8 * (height//8) * 4 or not np.isfinite(raw).all():
                 raise RuntimeError("Invalid batch latent")
             latents.append(raw.reshape(height//8,width//8,4).transpose(2,0,1)/np.float32(0.13025))
             metrics.append(json.loads(prefix.with_suffix(".json").read_text()))
-        return (torch.from_numpy(np.stack(images)),json.dumps(metrics),{"samples":torch.from_numpy(np.ascontiguousarray(np.stack(latents)))})
+        return (torch.from_numpy(np.stack(images)) if decode_image else None,json.dumps(metrics),{"samples":torch.from_numpy(np.ascontiguousarray(np.stack(latents)))})
 
 
 class IllustriousMetalSample(IllustriousMetalGenerate):
+    DECODE_IMAGE = True
+
     @classmethod
     def INPUT_TYPES(cls):
         inputs = super().INPUT_TYPES()
@@ -330,10 +346,18 @@ class IllustriousMetalSample(IllustriousMetalGenerate):
         if samples.shape[0] > 1:
             if clean is not None:
                 raise ValueError("Batch sampling currently requires empty LATENT and full denoise")
-            return _batch_generate(checkpoint,positive,negative,width,height,seed,steps,cfg,sampler,scheduler,loras,samples.shape[0],noise_array,schedule)
-        return self.generate(checkpoint, positive, negative, width, height, seed,
-                             steps, cfg, sampler, scheduler, loras,
-                             noise_array=noise_array, explicit_schedule=schedule, return_latent=True, clean_latent=clean)
+            result = _batch_generate(checkpoint,positive,negative,width,height,seed,steps,cfg,sampler,scheduler,loras,samples.shape[0],noise_array,schedule,decode_image=self.DECODE_IMAGE)
+        else:
+            result = self.generate(checkpoint, positive, negative, width, height, seed,
+                                   steps, cfg, sampler, scheduler, loras,
+                                   noise_array=noise_array, explicit_schedule=schedule, return_latent=True, clean_latent=clean, decode_image=self.DECODE_IMAGE)
+        return result if self.DECODE_IMAGE else (result[2],result[1])
+
+
+class IllustriousMetalLatent(IllustriousMetalSample):
+    DECODE_IMAGE = False
+    RETURN_TYPES = ("LATENT", "STRING")
+    RETURN_NAMES = ("latent", "metrics_json")
 
 
 class IllustriousMetalEdit(IllustriousMetalGenerate):
@@ -367,10 +391,12 @@ NODE_CLASS_MAPPINGS = {
     "IllustriousMetalGenerate": IllustriousMetalGenerate,
     "IllustriousMetalEdit": IllustriousMetalEdit,
     "IllustriousMetalSample": IllustriousMetalSample,
+    "IllustriousMetalLatent": IllustriousMetalLatent,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "IllustriousMetalLoRA": "Illustrious Metal LoRA",
     "IllustriousMetalGenerate": "Illustrious Metal Generate",
     "IllustriousMetalEdit": "Illustrious Metal Edit",
     "IllustriousMetalSample": "Illustrious Metal Sample",
+    "IllustriousMetalLatent": "Illustrious Metal Latent",
 }

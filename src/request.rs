@@ -146,6 +146,7 @@ pub(crate) struct RenderRequest {
     pub(crate) ancestral_noise: Option<String>,
     pub(crate) gpu_sampling: bool,
     pub(crate) checkpoint_every: usize,
+    pub(crate) latent_only: bool,
 }
 
 impl RenderRequest {
@@ -267,6 +268,7 @@ impl RenderRequest {
             spatial_threshold,
             gpu_sampling,
             checkpoint_every,
+            latent_only: a.has("--latent-only"),
         }
         .validate(options, fast_math)
     }
@@ -278,6 +280,10 @@ impl RenderRequest {
         let (cfg, cfg_end) = (self.cfg, self.cfg_end);
         let init = &self.init;
         let editing = init.is_some() || self.init_latent.is_some();
+        ensure!(
+            !self.latent_only || (self.mask_path.is_none() && self.region.is_none()),
+            "latent-only does not support pixel compositing or crop regions"
+        );
         ensure!(
             self.mask_path.is_none() || init.is_some(),
             "mask requires init-image"
@@ -547,6 +553,19 @@ mod tests {
         assert_eq!(r.sigmas.len(), 5);
         assert_eq!(r.prompt, "silver hair");
         assert_eq!(r.cfg_end, 1.);
+    }
+    #[test]
+    fn latent_only_rejects_pixel_compositing() {
+        assert!(parse(&["--latent-only"]).unwrap().latent_only);
+        assert!(parse(&[
+            "--latent-only",
+            "--init-image",
+            "a.png",
+            "--mask",
+            "mask.png"
+        ])
+        .is_err());
+        assert!(!parse(&[]).unwrap().latent_only);
     }
     #[test]
     fn rejects_invalid_requests_without_model() {

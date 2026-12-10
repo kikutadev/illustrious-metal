@@ -121,6 +121,7 @@
       },
       "widgets_values": [
         "smooth-booster-v3.safetensors",
+        0.5,
         0.5
       ]
     },
@@ -160,6 +161,7 @@
       },
       "widgets_values": [
         "facelightup-xl-v20.safetensors",
+        0.5,
         0.5
       ]
     }

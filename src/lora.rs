@@ -164,9 +164,12 @@ type MergeJob<'a, 'b> = (
 fn adapter_jobs<'a, 'b>(
     st: &SafeTensors<'a>,
     ad: &SafeTensors<'b>,
-    strength: f32,
+    strengths: (f32, f32),
 ) -> Result<Vec<MergeJob<'a, 'b>>> {
-    ensure!(strength.is_finite(), "nonfinite strength");
+    ensure!(
+        strengths.0.is_finite() && strengths.1.is_finite(),
+        "nonfinite strength"
+    );
     let mut aliases = HashMap::<String, (&str, Option<usize>)>::new();
     for k in st.names() {
         if let Some(n) = alias(k) {
@@ -248,6 +251,11 @@ fn adapter_jobs<'a, 'b>(
             full
         };
         let (o, i, r) = dimensions(&w, &dn, &up)?;
+        let strength = if target.starts_with("model.diffusion_model.") {
+            strengths.0
+        } else {
+            strengths.1
+        };
         let s = strength * alpha.unwrap_or(r as f32) / r as f32;
         ensure!(s.is_finite(), "nonfinite scale");
         used.insert(k.to_string());
@@ -371,7 +379,7 @@ impl AdapterOverlay {
 pub(crate) fn fold_adapters(
     g: &Gpu,
     st: &SafeTensors<'_>,
-    specs: &[(String, f32)],
+    specs: &[(String, f32, f32)],
 ) -> Result<(AdapterOverlay, serde_json::Value)> {
     let mut overlay = AdapterOverlay {
         file: None,
@@ -380,10 +388,10 @@ pub(crate) fn fold_adapters(
     };
     let mut end = 0usize;
     let mut reports = Vec::new();
-    for (path, strength) in specs {
+    for (path, strength, clip_strength) in specs {
         let map = unsafe { Mmap::map(&fs::File::open(path)?)? };
         let ad = SafeTensors::deserialize(&map)?;
-        let jobs = adapter_jobs(st, &ad, *strength)?;
+        let jobs = adapter_jobs(st, &ad, (*strength, *clip_strength))?;
         let count = jobs.len();
         let mut inactive = 0;
         for (key, w, dn, up, o, i, r, s) in jobs {
@@ -442,7 +450,7 @@ pub(crate) fn fold_adapters(
             };
             file.write_all_at(&merged, (start + offset) as u64)?;
         }
-        reports.push(json!({"path": path, "scale": strength, "targets": count, "inactive_clip_l_targets": inactive}));
+        reports.push(json!({"path": path, "scale": strength, "clip_scale": clip_strength, "targets": count, "inactive_clip_l_targets": inactive}));
     }
     if let Some(file) = &overlay.file {
         // write_all_at completed synchronously. Mapping observes the same file's
@@ -466,7 +474,7 @@ pub(crate) fn inspect_lora(
     let adapter = unsafe { Mmap::map(&adapter_file)? };
     let st = SafeTensors::deserialize(&base)?;
     let ad = SafeTensors::deserialize(&adapter)?;
-    let jobs = adapter_jobs(&st, &ad, strength)?;
+    let jobs = adapter_jobs(&st, &ad, (strength, strength))?;
     let mut unet = 0;
     let mut clip_l = 0;
     let mut clip_g = 0;
@@ -512,7 +520,7 @@ pub unsafe fn merge_lora(
     let adapter_file = fs::File::open(adapter_path)?;
     let am = unsafe { Mmap::map(&adapter_file)? };
     let ad = SafeTensors::deserialize(&am)?;
-    let jobs = adapter_jobs(&st, &ad, strength)?;
+    let jobs = adapter_jobs(&st, &ad, (strength, strength))?;
     let out = std::path::Path::new(output_path);
     ensure!(!out.exists(), "output exists");
     let temp = out.with_extension("safetensors.partial");
@@ -646,15 +654,18 @@ mod tests {
         assert_eq!(actual.tensor(key)?.data(), half_bytes(&expected));
         let g = Gpu::new(crate::gpu::GpuConfig::default())?;
         let base_st = SafeTensors::deserialize(&base)?;
-        let (overlay, report) = fold_adapters(&g, &base_st, &[(paths[1].clone(), 0.5)])?;
+        let (overlay, report) = fold_adapters(&g, &base_st, &[(paths[1].clone(), 0.5, 0.5)])?;
         assert_eq!(overlay.get(key).unwrap(), half_bytes(&expected));
         assert_eq!(report[0]["targets"], 1);
-        let (zero, _) = fold_adapters(&g, &base_st, &[(paths[1].clone(), 0.)])?;
+        let (zero, _) = fold_adapters(&g, &base_st, &[(paths[1].clone(), 0., 0.)])?;
         assert!(zero.is_empty());
         let (both, _) = fold_adapters(
             &g,
             &base_st,
-            &[(paths[1].clone(), 0.5), (paths[1].clone(), -0.25)],
+            &[
+                (paths[1].clone(), 0.5, 0.5),
+                (paths[1].clone(), -0.25, -0.25),
+            ],
         )?;
         let expected_both: Vec<_> = expected
             .iter()
@@ -704,20 +715,21 @@ mod tests {
                 let _ = fs::remove_file(&self.0);
             }
         }
-        let file = Temp(
-            std::env::temp_dir().join(format!(
+        let file = Temp(std::env::temp_dir().join(format!(
                 "illustrious-inactive-clip-{}-{}.safetensors",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)?
                     .as_nanos()
-            )),
-        );
+            )));
         fs::write(&file.0, adapter)?;
         let st = SafeTensors::deserialize(&base)?;
         let g = Gpu::new(crate::gpu::GpuConfig::default())?;
-        let (overlay, report) =
-            fold_adapters(&g, &st, &[(file.0.to_string_lossy().into_owned(), 1.0)])?;
+        let (overlay, report) = fold_adapters(
+            &g,
+            &st,
+            &[(file.0.to_string_lossy().into_owned(), 1.0, 1.0)],
+        )?;
         assert!(overlay.is_empty());
         assert_eq!(report[0]["targets"], 1);
         assert_eq!(report[0]["inactive_clip_l_targets"], 1);
@@ -746,7 +758,7 @@ mod tests {
         )?;
         let base = SafeTensors::deserialize(&base)?;
         let ad = SafeTensors::deserialize(&adapter)?;
-        let jobs = adapter_jobs(&base, &ad, 1.)?;
+        let jobs = adapter_jobs(&base, &ad, (1., 1.))?;
         assert_eq!(jobs.len(), 1);
         let (_, w, dn, up, o, i, r, s) = &jobs[0];
         assert_eq!(
@@ -760,6 +772,47 @@ mod tests {
             .map(|v| half::f16::from_f32(v).to_bits())
             .collect();
         assert_eq!(result, crate::util::bytes(&expected));
+        Ok(())
+    }
+    #[test]
+    fn independent_scales_select_unet_and_both_clip_encoders() -> Result<()> {
+        use safetensors::tensor::serialize;
+        let u = "model.diffusion_model.input_blocks.0.0.weight";
+        let l = "conditioner.embedders.0.transformer.text_model.encoder.layers.0.mlp.fc1.weight";
+        let g = "conditioner.embedders.1.model.transformer.resblocks.0.mlp.c_fc.weight";
+        let w = [0u8; 2];
+        let base = serialize(
+            [u, l, g].map(|k| (k, TensorView::new(Dtype::F16, vec![1, 1], &w).unwrap())),
+            None,
+        )?;
+        let one = 1.0f32.to_le_bytes();
+        let names = [
+            "lora_unet_conv_in",
+            "lora_te1_text_model_encoder_layers_0_mlp_fc1",
+            "lora_te2_text_model_encoder_layers_0_mlp_fc1",
+        ];
+        let tensors = names
+            .iter()
+            .flat_map(|name| {
+                ["lora_down.weight", "lora_up.weight"].map(|suffix| {
+                    (
+                        format!("{name}.{suffix}"),
+                        TensorView::new(Dtype::F32, vec![1, 1], &one).unwrap(),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let adapter = serialize(tensors, None)?;
+        let st = SafeTensors::deserialize(&base)?;
+        let ad = SafeTensors::deserialize(&adapter)?;
+        for (model, clip) in [(0.5, 0.25), (0., 1.), (1., 0.), (-0.5, -0.25)] {
+            let jobs = adapter_jobs(&st, &ad, (model, clip))?;
+            assert_eq!(jobs.len(), 3);
+            for job in jobs {
+                assert_eq!(job.7, if job.0 == u { model } else { clip });
+            }
+        }
+        assert!(adapter_jobs(&st, &ad, (0., f32::NAN)).is_err());
         Ok(())
     }
     #[test]

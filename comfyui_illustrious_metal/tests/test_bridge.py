@@ -44,6 +44,14 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(second[-1], ("/loras/style.safetensors", -0.25))
         self.assertEqual(self.bridge.IllustriousMetalGenerate.INPUT_TYPES()["required"]["checkpoint"][0], ["model.safetensors"])
 
+    def test_independent_lora_strengths(self):
+        node = self.bridge.IllustriousMetalLoRA()
+        first, = node.append("a.safetensors", 0.5, strength_clip=0.0)
+        second, = node.append("b.safetensors", 0.0, previous=first, strength_clip=-0.25)
+        self.assertEqual(second, (("/loras/a.safetensors",0.5,0.0),("/loras/b.safetensors",0.0,-0.25)))
+        cmd = self.bridge._command("/bin/engine","tok","model","profile","out",256,256,42,2,5,"euler","normal",second)
+        self.assertEqual(cmd[-12:], ["--lora","/loras/a.safetensors","--lora-scale","0.5","--lora-clip-scale","0.0","--lora","/loras/b.safetensors","--lora-scale","0.0","--lora-clip-scale","-0.25"])
+
     def test_image_contract_and_command(self):
         calls = []
         def fake_run(cmd, log, steps):
@@ -152,6 +160,24 @@ class BridgeTests(unittest.TestCase):
             image, metrics, latent=self.bridge.IllustriousMetalGenerate().generate("m","p","n",256,256,42,2,5,"euler","normal",return_latent=True)
         np.testing.assert_array_equal(latent["samples"],raw.transpose(2,0,1)[None]/np.float32(0.13025))
 
+    def test_latent_only_output_needs_no_png(self):
+        class Tensor:
+            def __init__(self,a): self.a=a
+            def detach(self): return self
+            def cpu(self): return self
+            def float(self): return self
+            def numpy(self): return self.a
+        raw = np.arange(32*32*4,dtype=np.float32).reshape(32,32,4)
+        def fake_run(cmd,log,steps):
+            self.assertIn("--latent-only",cmd)
+            prefix=Path(cmd[6])
+            prefix.with_suffix(".json").write_text('{"latent_only":true}')
+            raw.astype("<f4").tofile(prefix.with_name(prefix.name+"-latent.f32"))
+        with patch.object(self.bridge,"_engine",return_value=(Path("/bin/engine"),Path("/tokenizer"))), patch.object(self.bridge,"_run",side_effect=fake_run), patch.object(self.bridge.torch,"from_numpy",side_effect=lambda x:x):
+            latent,metrics=self.bridge.IllustriousMetalLatent().sample("m","p","n",42,2,5,"euler","normal",{"samples":Tensor(np.zeros((1,4,32,32),np.float32))})
+        self.assertTrue(json.loads(metrics)["latent_only"])
+        np.testing.assert_array_equal(latent["samples"],raw.transpose(2,0,1)[None]/np.float32(0.13025))
+
     def test_batch_manifest_noise_and_outputs(self):
         noise = np.arange(2*32*32*4,dtype=np.float32).reshape(2,32,32,4)
         def fake_run(cmd, log, steps, count):
@@ -185,6 +211,20 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(set(required) <= set(sample["4"]["inputs"]))
         self.assertEqual(sample["4"]["inputs"]["noise"], ["2",0])
         self.assertEqual(sample["4"]["inputs"]["sigmas"], ["3",0])
+        refine = json.loads((ROOT / "workflows/latent-refine-api.json").read_text())
+        refine_ui = json.loads((ROOT / "workflows/latent-refine.json").read_text())
+        self.assertEqual(refine["4"]["class_type"], "IllustriousMetalLatent")
+        self.assertEqual(refine["5"]["inputs"]["samples"], ["4",0])
+        self.assertEqual(refine["7"]["inputs"]["sigmas"], ["6",1])
+        nodes = {n["id"]:n for n in refine_ui["nodes"]}
+        for lid,src,slot,dst,port,kind in refine_ui["links"]:
+            output = nodes[src]["outputs"][slot]
+            entry = nodes[dst]["inputs"][port]
+            self.assertEqual(output["type"],kind)
+            self.assertEqual(entry["type"],kind)
+            self.assertIn(lid,output["links"])
+            self.assertEqual(entry["link"],lid)
+            self.assertEqual(refine[str(dst)]["inputs"][entry["name"]],[str(src),slot])
         dual = json.loads((ROOT / "workflows/generate-loras-api.json").read_text())
         self.assertEqual(dual["1"]["inputs"]["loras"], ["4",0])
         self.assertEqual(dual["4"]["inputs"]["previous"], ["3",0])
