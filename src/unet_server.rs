@@ -17,7 +17,7 @@ impl Request {
             (1..=2).contains(&self.batch)
                 && [self.width, self.height]
                     .iter()
-                    .all(|&v| (32..=256).contains(&v) && v % 4 == 0),
+                    .all(|&v| (8..=256).contains(&v) && v % 4 == 0),
             "invalid SDXL latent dimensions"
         );
         ensure!(
@@ -166,6 +166,8 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             context_hits += 1;
         } else {
             context_misses += 1;
+            model.state.external_context.borrow_mut().remove(&slot);
+            model.state.external_adm.borrow_mut().remove(&slot);
             model
                 .state
                 .kv_cache
@@ -190,8 +192,8 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     }
     model.g.flush()?;
     eprintln!(
-        "predictor context hits={context_hits} misses={context_misses} sampled_metal_peak_bytes={} resident_bytes={} weight_metrics={}",
-        model.g.peak_bytes(), model.weights.cached_bytes(), model.weights.metrics()
+        "predictor context hits={context_hits} misses={context_misses} adm_hits={} sampled_metal_peak_bytes={} resident_bytes={} weight_metrics={}",
+        model.state.external_adm_hits.get(), model.g.peak_bytes(), model.weights.cached_bytes(), model.weights.metrics()
     );
     Ok(())
 }
@@ -223,6 +225,12 @@ mod tests {
             timestep: 999.,
         };
         assert!(r.validate().is_ok());
+        r.width = 8;
+        r.height = 12;
+        assert!(r.validate().is_ok());
+        r.width = 7;
+        assert!(r.validate().is_err());
+        r.width = 8;
         r.batch = 3;
         assert!(r.validate().is_err());
         r.batch = 1;

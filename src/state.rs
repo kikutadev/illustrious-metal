@@ -19,6 +19,10 @@ pub(crate) struct InferenceState {
     pub(crate) conditioning_size: Cell<Option<[usize; 6]>>,
     pub(crate) kv_cache: RefCell<HashMap<(String, u64), (Tensor, Tensor)>>,
     pub(crate) context_id: Cell<u64>,
+    // Only used by the external predictor, whose context IDs are exact-match slots.
+    pub(crate) external_context: RefCell<HashMap<u64, Tensor>>,
+    pub(crate) external_adm: RefCell<HashMap<u64, (Vec<f32>, Tensor)>>,
+    pub(crate) external_adm_hits: Cell<u64>,
 }
 
 impl Default for InferenceState {
@@ -39,6 +43,9 @@ impl Default for InferenceState {
             conditioning_size: Cell::new(None),
             kv_cache: RefCell::new(HashMap::new()),
             context_id: Cell::new(0),
+            external_context: RefCell::new(HashMap::new()),
+            external_adm: RefCell::new(HashMap::new()),
+            external_adm_hits: Cell::new(0),
         }
     }
 }

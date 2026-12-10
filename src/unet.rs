@@ -240,7 +240,24 @@ impl Model<'_> {
             }
             self.state.context_id.set(h.finish());
         }
-        let ctx = self.from_vec(context, batch, context.len() / (2048 * batch), 2048)?;
+        let slot = self.state.context_id.get();
+        let ctx = if adm_override.is_some() {
+            let hit = self.state.external_context.borrow().get(&slot).cloned();
+            match hit {
+                Some(ctx) => ctx,
+                None => {
+                    let ctx =
+                        self.from_vec(context, batch, context.len() / (2048 * batch), 2048)?;
+                    self.state
+                        .external_context
+                        .borrow_mut()
+                        .insert(slot, ctx.clone());
+                    ctx
+                }
+            }
+        } else {
+            self.from_vec(context, batch, context.len() / (2048 * batch), 2048)?
+        };
         let mut adm = Vec::with_capacity(batch * 2816);
         if let Some(a) = adm_override {
             adm.extend_from_slice(a);
@@ -264,12 +281,45 @@ impl Model<'_> {
         self.silu(&e)?;
         let emb = self.linear(&e, &format!("{p}.time_embed.2"))?;
         drop(e);
-        let te = self.from_vec(&adm, batch, 1, 2816)?;
-        let e = self.linear(&te, &format!("{p}.label_emb.0.0"))?;
-        self.silu(&e)?;
-        let a = self.linear(&e, &format!("{p}.label_emb.0.2"))?;
+        let cached = if adm_override.is_some() {
+            self.state
+                .external_adm
+                .borrow()
+                .get(&slot)
+                .and_then(|(key, value)| {
+                    (key.len() == adm.len()
+                        && key
+                            .iter()
+                            .zip(&adm)
+                            .all(|(x, y)| x.to_bits() == y.to_bits()))
+                    .then(|| value.clone())
+                })
+        } else {
+            None
+        };
+        let a = match cached {
+            Some(a) => {
+                self.state
+                    .external_adm_hits
+                    .set(self.state.external_adm_hits.get() + 1);
+                a
+            }
+            None => {
+                let te = self.from_vec(&adm, batch, 1, 2816)?;
+                let e = self.linear(&te, &format!("{p}.label_emb.0.0"))?;
+                self.silu(&e)?;
+                let a = self.linear(&e, &format!("{p}.label_emb.0.2"))?;
+                if adm_override.is_some() {
+                    self.state
+                        .external_adm
+                        .borrow_mut()
+                        .insert(slot, (adm, a.clone()));
+                }
+                a
+            }
+        };
         self.add(&emb, &a)?;
-        drop((a, e, te));
+        drop(a);
         self.silu(&emb)?;
         let mut h = self.conv(&x, &format!("{p}.input_blocks.0.0"), 1, 1, 1)?;
         self.trace(&h, "down0")?;

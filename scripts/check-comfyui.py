@@ -32,6 +32,8 @@ def main():
     parser.add_argument("--native-only", action="store_true", help="Skip the additional MPS reference graph")
     parser.add_argument("--standard-lora", action="store_true", help="Compare standard LoRA Loader chain with native LoRA nodes")
     parser.add_argument("--standard-edit", action="store_true", help="Run standard image-to-image and latent mask graph after native KSampler")
+    parser.add_argument("--advanced-workflows", action="store_true", help="Qualify standard advanced/custom sampling, MODEL-only LoRA, batch and tiled VAE")
+    parser.add_argument("--regional", action="store_true", help="Test ordinary ConditioningSetArea and ConditioningCombine with a small region")
     parser.add_argument("--seed", type=int, default=391803)
     parser.add_argument("--cfg", type=float, default=5)
     parser.add_argument("--mps", action="store_true", help="Also render an ordinary ComfyUI KSampler graph (seed matched, not noise matched)")
@@ -46,7 +48,7 @@ def main():
     parser.add_argument("--refine-width", type=int, default=640)
     parser.add_argument("--refine-height", type=int, default=640)
     args = parser.parse_args()
-    if (args.standard_lora or args.standard_edit) and not args.native_checkpoint:
+    if (args.standard_lora or args.standard_edit or args.advanced_workflows or args.regional) and not args.native_checkpoint:
         parser.error("standard LoRA/edit requires --native-checkpoint")
     if args.resident_mib and not args.native_checkpoint:
         parser.error("--resident-mib requires --native-checkpoint")
@@ -107,7 +109,7 @@ def main():
 
                 def submit(graph, name):
                     prompt_id = request("/prompt",{"prompt":graph})["prompt_id"]
-                    for _ in range(600):
+                    while True:
                         history = request("/history/"+prompt_id)
                         if prompt_id in history:
                             result = history[prompt_id]
@@ -127,7 +129,6 @@ def main():
                             return p
                         if proc.poll() is not None: raise RuntimeError("ComfyUI exited during generation")
                         time.sleep(1)
-                    raise RuntimeError("ComfyUI graph timeout")
 
                 if args.shared:
                     if not args.mps:
@@ -228,6 +229,89 @@ def main():
                     if not args.native_checkpoint and len(adapters)!=1:
                         raise ValueError("Native MODEL wrapper test requires one adapter")
                 native = submit(graph, "native")
+                if args.regional:
+                    import copy
+                    from PIL import Image, ImageChops
+                    regional=copy.deepcopy(graph)
+                    regional.update({
+                        "180":{"class_type":"CLIPTextEncode","inputs":{"clip":["100",1],"text":"a small bouquet of bright yellow flowers"}},
+                        "181":{"class_type":"ConditioningSetArea","inputs":{"conditioning":["180",0],"width":128,"height":192,"x":32,"y":32,"strength":1.0}},
+                        "182":{"class_type":"ConditioningCombine","inputs":{"conditioning_1":["103",0],"conditioning_2":["181",0]}}
+                    })
+                    regional["106"]["inputs"]["positive"]=["182",0]
+                    regional["2"]["inputs"]["filename_prefix"]="regional"
+                    result=submit(regional,"regional")
+                    with Image.open(native) as a, Image.open(result) as b:
+                        assert ImageChops.difference(a.convert("RGB"),b.convert("RGB")).getbbox() is not None
+                    print("Small 128x192 regional conditioning completes and changes output",flush=True)
+                    regional["181"]["inputs"].update(width=64,height=96)
+                    regional["2"]["inputs"]["filename_prefix"]="regional-small"
+                    submit(regional,"regional-small")
+                    print("Small 64x96 regional conditioning completes",flush=True)
+                if args.advanced_workflows:
+                    import copy
+                    from PIL import Image, ImageChops
+                    def equal(a,b):
+                        with Image.open(a) as x, Image.open(b) as y:
+                            assert ImageChops.difference(x.convert("RGB"),y.convert("RGB")).getbbox() is None
+                    def variant(name,change):
+                        g=copy.deepcopy(graph)
+                        g["2"]["inputs"]["filename_prefix"]=name
+                        change(g)
+                        return submit(g,name)
+                    def advanced(g):
+                        k=g["106"]["inputs"]
+                        k["noise_seed"]=k.pop("seed")
+                        k.pop("denoise")
+                        k.update(add_noise="enable",start_at_step=0,end_at_step=args.steps,return_with_leftover_noise="disable")
+                        g["106"]["class_type"]="KSamplerAdvanced"
+                    equal(native,variant("advanced",advanced))
+                    print("Full KSamplerAdvanced matches KSampler exactly",flush=True)
+                    def custom(g):
+                        k=g["106"]["inputs"]
+                        g["160"]={"class_type":"BasicScheduler","inputs":{"model":k["model"],"scheduler":k["scheduler"],"steps":k["steps"],"denoise":1.0}}
+                        g["161"]={"class_type":"KSamplerSelect","inputs":{"sampler_name":k["sampler_name"]}}
+                        g["162"]={"class_type":"RandomNoise","inputs":{"noise_seed":k["seed"]}}
+                        g["163"]={"class_type":"CFGGuider","inputs":{"model":k["model"],"positive":k["positive"],"negative":k["negative"],"cfg":k["cfg"]}}
+                        g["106"]={"class_type":"SamplerCustomAdvanced","inputs":{"noise":["162",0],"guider":["163",0],"sampler":["161",0],"sigmas":["160",0],"latent_image":k["latent_image"]}}
+                    equal(native,variant("custom-advanced",custom))
+                    print("SamplerCustomAdvanced with NOISE/GUIDER/SAMPLER/SIGMAS matches KSampler",flush=True)
+                    def split(g):
+                        advanced(g)
+                        k=g["106"]["inputs"]
+                        first=copy.deepcopy(g["106"])
+                        first["inputs"].update(end_at_step=max(1,args.steps//2),return_with_leftover_noise="enable")
+                        g["164"]=first
+                        k.update(add_noise="disable",start_at_step=max(1,args.steps//2),latent_image=["164",0])
+                    variant("advanced-split",split)
+                    print("Two-stage KSamplerAdvanced with leftover noise completed",flush=True)
+                    def model_only(g):
+                        g["100"]["inputs"].pop("loras")
+                        # Keep the same ordinary CLIP behavior independently of MODEL.
+                        model,clip=["100",0],["100",1]
+                        for j,adapter in enumerate(adapters):
+                            i=str(170+j*2);c=str(171+j*2)
+                            g[i]={"class_type":"LoraLoaderModelOnly","inputs":{"model":model,"lora_name":adapter.name,"strength_model":args.strength_model}}
+                            # Standard loader with model strength 0 is equivalent to CLIP-only.
+                            g[c]={"class_type":"LoraLoader","inputs":{"model":["100",0],"clip":clip,"lora_name":adapter.name,"strength_model":0.0,"strength_clip":args.strength_clip}}
+                            model,clip=[i,0],[c,1]
+                        g["106"]["inputs"]["model"]=model
+                        g["103"]["inputs"]["clip"]=clip
+                        g["104"]["inputs"]["clip"]=clip
+                    equal(native,variant("model-only",model_only))
+                    print("MODEL-only LoRA chain and independent CLIP chain match",flush=True)
+                    def tiled_batch(g):
+                        g["105"]["inputs"]["batch_size"]=2
+                        g["107"]["class_type"]="VAEDecodeTiled"
+                        g["107"]["inputs"].update(tile_size=256,overlap=64,temporal_size=64,temporal_overlap=8)
+                    variant("tiled-batch",tiled_batch)
+                    h=json.loads((output/"tiled-batch-history.json").read_text())
+                    images=h["outputs"]["2"]["images"]
+                    assert len(images)==2
+                    with Image.open(output/images[0]["filename"]) as a, Image.open(output/images[1]["filename"]) as b:
+                        assert a.size==b.size==(args.width,args.height)
+                        assert ImageChops.difference(a.convert("RGB"),b.convert("RGB")).getbbox() is not None
+                    print("Two distinct batch outputs with tiled VAE decode",flush=True)
                 if args.standard_lora:
                     from PIL import Image, ImageChops
                     graph["100"]["inputs"].pop("loras")

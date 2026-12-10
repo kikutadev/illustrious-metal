@@ -219,8 +219,8 @@ def wrap_model(model, checkpoint, command):
         if x.ndim!=4 or x.shape[1]!=4 or context is None or y is None:
             raise ValueError("Expected SDXL latent, context and ADM")
         b,c,h,w=x.shape
-        if not 1<=b<=32 or not all(32<=s<=256 and s%4==0 for s in (h,w)):
-            raise ValueError("Expected SDXL latent dimensions 32–256 divisible by four")
+        if not 1<=b<=32 or not all(8<=s<=256 and s%4==0 for s in (h,w)):
+            raise ValueError("Expected SDXL latent dimensions 8–256 divisible by four (64–2048 image pixels, multiples of 32)")
         if context.ndim!=3 or context.shape[0]!=b or context.shape[2]!=2048 or not 1<=context.shape[1]<=616 or tuple(y.shape)!=(b,2816) or timesteps.numel()!=b:
             raise ValueError("Invalid SDXL context, ADM or timestep")
         times=timesteps.detach().cpu().float().reshape(-1).tolist()
