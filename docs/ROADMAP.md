@@ -11,6 +11,10 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - All prior gallery images are withdrawn at the owner's request. Keep generation candidates private, independently review each original in the artwork library and obtain owner approval before any future public gallery publication. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
+## Next integration acceptance
+
+Keep examples private until independently reviewed and approved. Prioritize standard ComfyUI empty LATENT, NOISE, SIGMAS and LATENT output interoperability, with explicit SDXL layout/scaling checks and actual standard VAE Decode execution. Compare native and MPS with shared noise and schedule, not just seed. Validate artwork separately and continue exact-output performance experiments.
+
 ## Iterative validation — 2026-12-11
 
 Completed real ComfyUI 0.37.0 (`6d9d95e4515c243c4e81d3cde99164c8bd866056`, PyTorch 2.15.0) API execution of the native generation node, two chained real LoRAs, ordinary SaveImage, and masked editing. The 512×512 masked graph preserves all 196,608 unmasked pixels exactly and changes the masked region. The bridge is whole-image based, not a KSampler drop-in. See [ComfyUI instructions](../comfyui_illustrious_metal/README.md) and [gallery](../gallery/README.md).
