@@ -1,5 +1,7 @@
 """Experimental standard MODEL wrapper for the native SDXL epsilon predictor."""
 import contextlib
+import functools
+import logging
 import json
 import math
 import os
@@ -7,6 +9,7 @@ import select
 from pathlib import Path
 import subprocess
 import tempfile
+import uuid
 
 import numpy as np
 import torch
@@ -48,6 +51,11 @@ class Predictor:
                             child.wait()
                 child.stdin.close()
                 child.stdout.close()
+                if child.returncode==0:
+                    log.seek(0)
+                    diagnostics=log.read().decode(errors='replace').strip()
+                    if diagnostics:
+                        logging.info("Illustrious Metal predictor: %s",diagnostics[-8192:])
 
     def _read(self, count):
         chunks = bytearray()
@@ -111,15 +119,97 @@ def _check_model(patcher, checkpoint, wrapped=False):
         raise ValueError("Injected or additional MODELs are unsupported")
 
 
+def install_native_lora_keys():
+    """Extend ComfyUI's key discovery for native MODELs only; don't create dummy weights."""
+    from comfy import lora
+    original=lora.model_lora_keys_unet
+    if getattr(original,"_illustrious_native_keys",False):
+        return
+    @functools.wraps(original)
+    def discover(model,key_map=None):
+        result=original(model,{} if key_map is None else key_map)
+        if isinstance(getattr(model,"diffusion_model",None),NativeDiffusion):
+            for key in model.native_weight_shapes:
+                stem=key[len("diffusion_model."):-len(".weight")]
+                result["lora_unet_"+stem.replace(".","_")]=key
+                result[key[:-len(".weight")]]=key
+        return result
+    discover._illustrious_native_keys=True
+    lora.model_lora_keys_unet=discover
+
+
+def collect_native_lora(patches, shapes, strength, strength_model):
+    """Translate ComfyUI's ordinary low-rank patches without materializing UNet weights."""
+    from comfy.weight_adapter.lora import LoRAAdapter
+    if not math.isfinite(strength) or abs(strength)>3 or strength_model!=1:
+        raise ValueError("Native LoRA requires finite strength in [-3,3] and unchanged base strength")
+    tensors, accepted = {}, []
+    for key, patch in patches.items():
+        name = key if isinstance(key,str) else key[0]
+        if not name.startswith("diffusion_model."):
+            continue  # CLIP is applied independently by ComfyUI.
+        if not isinstance(key,str) or name not in shapes:
+            raise ValueError(f"Unsupported native MODEL patch target: {name}")
+        accepted.append(key)
+        if strength==0:
+            continue
+        if type(patch) is not LoRAAdapter:
+            raise ValueError(f"Unsupported native MODEL adapter: {type(patch).__name__}")
+        up, down, alpha, mid, dora, reshape = patch.weights
+        if any(v is not None for v in (mid,dora,reshape)):
+            raise ValueError("Native MODEL supports ordinary LoRA only, not mid/DoRA/reshape")
+        base=shapes[name]
+        if (len(base) not in (2,4) or up.ndim!=len(base) or down.ndim!=len(base)
+                or tuple(down.shape[1:])!=base[1:] or up.shape[0]!=base[0]
+                or down.shape[0]<=0 or up.shape[1]!=down.shape[0]
+                or any(v!=1 for v in up.shape[2:])):
+            raise ValueError(f"Unsupported native LoRA shape for {name}")
+        stem="lora_unet_"+name[len("diffusion_model."):-len(".weight")].replace(".","_")
+        for suffix, value in ((".lora_up.weight",up),(".lora_down.weight",down)):
+            if value.dtype not in (torch.float16,torch.bfloat16,torch.float32):
+                raise ValueError("Unsupported native LoRA dtype")
+            tensors[stem+suffix]=value.detach()
+        if alpha is not None:
+            if not math.isfinite(float(alpha)):
+                raise ValueError("Nonfinite native LoRA alpha")
+            tensors[stem+".alpha"]=torch.tensor(float(alpha),dtype=torch.float32)
+    return accepted,tensors
+
+
+@contextlib.contextmanager
+def patched_command(command, patcher):
+    """Serialize clone-local adapters only for the duration of sampling."""
+    groups=patcher.get_attachment("illustrious_native_loras") or ()
+    if not groups:
+        yield command
+        return
+    from safetensors.torch import save_file
+    with tempfile.TemporaryDirectory(prefix="illustrious-metal-loras-") as tmp:
+        cmd=list(command)
+        for i,(strength,tensors) in enumerate(groups):
+            path=Path(tmp)/f"{i}.safetensors"
+            save_file({k:v.cpu().contiguous().clone() for k,v in tensors.items()},str(path))
+            cmd.extend(["--lora",str(path),"--lora-scale",str(strength),"--lora-clip-scale","0"])
+        yield cmd
+
+
 def wrap_model(model, checkpoint, command):
     from comfy.patcher_extension import WrappersMP
     _check_model(model,checkpoint)
     patched = model.clone()
     predictor = Predictor(command)
     def outer(executor,*args,**kwargs):
-        _check_model(executor.class_obj.model_patcher,checkpoint,wrapped=True)
-        with predictor.session():
-            return executor(*args,**kwargs)
+        patcher=executor.class_obj.model_patcher
+        _check_model(patcher,checkpoint,wrapped=True)
+        if predictor.child is not None:
+            raise RuntimeError("Concurrent Illustrious Metal sampling is unsupported")
+        with patched_command(command,patcher) as cmd:
+            predictor.command=cmd
+            try:
+                with predictor.session():
+                    return executor(*args,**kwargs)
+            finally:
+                predictor.command=command
     def diffusion(executor,x,timesteps=None,context=None,y=None,control=None,transformer_options=None,**kwargs):
         options = transformer_options or {}
         if control is not None or options.get("patches") or options.get("patches_replace"):
@@ -218,11 +308,24 @@ def load_native_checkpoint(checkpoint, command, embedding_directory, loras=None)
     model=config.get_model(weights,prefix,device=torch.device("cpu"))
     model.diffusion_model=NativeDiffusion()
     model.native_checkpoint=str(Path(checkpoint).resolve())
+    model.native_weight_shapes={k[len("model."):]:tuple(v.shape) for k,v in weights.items()
+                                if k.startswith(prefix) and k.endswith(".weight")}
+    install_native_lora_keys()
     class NativePatcher(model_patcher.ModelPatcher):
+        def clone_has_same_weights(self, clone, *args, **kwargs):
+            if (self.get_attachment("illustrious_native_loras") or
+                    clone.get_attachment("illustrious_native_loras")):
+                if self.patches_uuid!=clone.patches_uuid:
+                    return False
+            return super().clone_has_same_weights(clone,*args,**kwargs)
+
         def add_patches(self, patches, strength_patch=1.0, strength_model=1.0):
-            if strength_patch!=0 or strength_model!=1:
-                raise ValueError("Use native LoRA nodes for model strength; standard LoRA Loader supports CLIP strength only")
-            return []
+            accepted,tensors=collect_native_lora(patches,self.model.native_weight_shapes,strength_patch,strength_model)
+            if tensors:
+                old=self.get_attachment("illustrious_native_loras") or ()
+                self.set_attachments("illustrious_native_loras",old+((strength_patch,tensors),))
+                self.patches_uuid=uuid.uuid4()
+            return accepted
     patcher=NativePatcher(model,device,torch.device("cpu"))
     # Keep ordinary ComfyUI memory estimation for activations. No UNet parameter
     # bytes are counted or moved by the patcher.

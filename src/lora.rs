@@ -294,7 +294,7 @@ fn float_data(t: &TensorView) -> Result<Vec<f32>> {
     ensure!(v.iter().all(|v| v.is_finite()), "nonfinite adapter weights");
     Ok(v)
 }
-fn fold_weight(
+fn fold_weight<T>(
     g: &Gpu,
     base: &[u8],
     dn: &TensorView,
@@ -303,9 +303,10 @@ fn fold_weight(
     i: usize,
     r: usize,
     s: f32,
-) -> Result<Vec<u8>> {
+    consume: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
     if s == 0. {
-        return Ok(base.to_vec());
+        return consume(base);
     }
     let wb = g.data(base);
     let half = dn.dtype() == Dtype::F16 && up.dtype() == Dtype::F16;
@@ -341,7 +342,9 @@ fn fold_weight(
             .all(|b| u16::from_le_bytes([b[0], b[1]]) & 0x7c00 != 0x7c00),
         "nonfinite merged weight"
     );
-    Ok(raw.to_vec())
+    // Shared Metal storage is coherent after flush. Write or inspect it
+    // directly while the buffer is alive, without a full weight-sized copy.
+    consume(raw)
 }
 
 /// A private, file-backed overlay. Clean file pages can be reclaimed; only
@@ -419,21 +422,7 @@ pub(crate) fn fold_adapters(
                 previous.resize(len, 0);
                 file.read_exact_at(&mut previous, (range.start + offset) as u64)?;
             }
-            let merged = objc::rc::autoreleasepool(|| {
-                fold_weight(
-                    g,
-                    if prior.is_some() { &previous } else { w.data() },
-                    &dn,
-                    &up,
-                    o,
-                    i,
-                    r,
-                    s,
-                )
-            })
-            .with_context(|| {
-                format!("fold adapter {path}, target {key}, shape {o}x{i}, rank {r}")
-            })?;
+            let has_prior = prior.is_some();
             let start = if let Some(range) = prior {
                 range.start
             } else {
@@ -445,10 +434,28 @@ pub(crate) fn fold_adapters(
                 if offset != 0 || len != full.data().len() {
                     file.write_all_at(full.data(), start as u64)?;
                 }
-                overlay.ranges.insert(key, start..end);
+                overlay.ranges.insert(key.clone(), start..end);
                 start
             };
-            file.write_all_at(&merged, (start + offset) as u64)?;
+            objc::rc::autoreleasepool(|| {
+                fold_weight(
+                    g,
+                    if has_prior { &previous } else { w.data() },
+                    &dn,
+                    &up,
+                    o,
+                    i,
+                    r,
+                    s,
+                    |raw| {
+                        file.write_all_at(raw, (start + offset) as u64)?;
+                        Ok(())
+                    },
+                )
+            })
+            .with_context(|| {
+                format!("fold adapter {path}, target {key}, shape {o}x{i}, rank {r}")
+            })?;
         }
         reports.push(json!({"path": path, "scale": strength, "clip_scale": clip_strength, "targets": count, "inactive_clip_l_targets": inactive}));
     }
@@ -535,12 +542,14 @@ pub unsafe fn merge_lora(
         let t = Instant::now();
         let mut patched = 0u64;
         for (key, w, dn, up, o, i, r, s) in jobs.iter() {
-            let raw =
-                objc::rc::autoreleasepool(|| fold_weight(&g, w.data(), dn, up, *o, *i, *r, *s))
-                    .with_context(|| format!("fold {key}"))?;
             let offset = w.data().as_ptr() as usize - base.as_ptr() as usize;
-            file.write_all_at(&raw, offset as u64)?;
-            patched += raw.len() as u64;
+            patched += objc::rc::autoreleasepool(|| {
+                fold_weight(&g, w.data(), dn, up, *o, *i, *r, *s, |raw| {
+                    file.write_all_at(raw, offset as u64)?;
+                    Ok(raw.len() as u64)
+                })
+            })
+            .with_context(|| format!("fold {key}"))?;
         }
         file.flush()?;
         file.sync_all()?;
@@ -766,7 +775,7 @@ mod tests {
             8
         );
         let g = Gpu::new(crate::gpu::GpuConfig::default())?;
-        let result = fold_weight(&g, w.data(), dn, up, *o, *i, *r, *s)?;
+        let result = fold_weight(&g, w.data(), dn, up, *o, *i, *r, *s, |raw| Ok(raw.to_vec()))?;
         let expected: Vec<u16> = [0.125, 0.0625, 0.25, 0.125]
             .into_iter()
             .map(|v| half::f16::from_f32(v).to_bits())

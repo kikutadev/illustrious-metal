@@ -30,6 +30,8 @@ def main():
     parser.add_argument("--resident-mib", type=int, default=0)
     parser.add_argument("--compare-resident", action="store_true", help="Compare streaming and resident native checkpoint with identical inputs")
     parser.add_argument("--native-only", action="store_true", help="Skip the additional MPS reference graph")
+    parser.add_argument("--standard-lora", action="store_true", help="Compare standard LoRA Loader chain with native LoRA nodes")
+    parser.add_argument("--standard-edit", action="store_true", help="Run standard image-to-image and latent mask graph after native KSampler")
     parser.add_argument("--seed", type=int, default=391803)
     parser.add_argument("--cfg", type=float, default=5)
     parser.add_argument("--mps", action="store_true", help="Also render an ordinary ComfyUI KSampler graph (seed matched, not noise matched)")
@@ -44,6 +46,8 @@ def main():
     parser.add_argument("--refine-width", type=int, default=640)
     parser.add_argument("--refine-height", type=int, default=640)
     args = parser.parse_args()
+    if (args.standard_lora or args.standard_edit) and not args.native_checkpoint:
+        parser.error("standard LoRA/edit requires --native-checkpoint")
     if args.resident_mib and not args.native_checkpoint:
         parser.error("--resident-mib requires --native-checkpoint")
     if args.native_only and (not args.mps or args.shared):
@@ -224,6 +228,45 @@ def main():
                     if not args.native_checkpoint and len(adapters)!=1:
                         raise ValueError("Native MODEL wrapper test requires one adapter")
                 native = submit(graph, "native")
+                if args.standard_lora:
+                    from PIL import Image, ImageChops
+                    graph["100"]["inputs"].pop("loras")
+                    model,clip=["100",0],["100",1]
+                    for i,adapter in enumerate(adapters,150):
+                        graph[str(i)]={"class_type":"LoraLoader","inputs":{"model":model,"clip":clip,"lora_name":adapter.name,"strength_model":args.strength_model,"strength_clip":args.strength_clip}}
+                        model,clip=[str(i),0],[str(i),1]
+                    graph["106"]["inputs"]["model"]=model
+                    graph["103"]["inputs"]["clip"]=clip
+                    graph["104"]["inputs"]["clip"]=clip
+                    graph["2"]["inputs"]["filename_prefix"]="standard-lora"
+                    standard_lora=submit(graph,"standard-lora")
+                    with Image.open(native) as a, Image.open(standard_lora) as b:
+                        assert ImageChops.difference(a.convert("RGB"),b.convert("RGB")).getbbox() is None
+                    print("Standard and native LoRA chains yield identical RGB pixels",flush=True)
+                if args.standard_edit:
+                    from PIL import Image,ImageChops
+                    import numpy as np
+                    input_dir=base/"input"
+                    input_dir.mkdir(exist_ok=True)
+                    shutil.copyfile(native,input_dir/"source.png")
+                    mask=np.zeros((args.height,args.width),dtype=np.uint8)
+                    mask[args.height//4:args.height*3//4,args.width//4:args.width*3//4]=255
+                    Image.fromarray(mask).save(input_dir/"mask.png")
+                    graph.update({
+                        "200":{"class_type":"LoadImage","inputs":{"image":"source.png"}},
+                        "201":{"class_type":"VAEEncode","inputs":{"pixels":["200",0],"vae":["100",2]}},
+                        "202":{"class_type":"LoadImageMask","inputs":{"image":"mask.png","channel":"red"}},
+                        "203":{"class_type":"SetLatentNoiseMask","inputs":{"samples":["201",0],"mask":["202",0]}}
+                    })
+                    graph["106"]["inputs"].update(latent_image=["201",0],denoise=.6)
+                    graph["2"]["inputs"]["filename_prefix"]="standard-img2img"
+                    img2img=submit(graph,"standard-img2img")
+                    graph["106"]["inputs"]["latent_image"]=["203",0]
+                    graph["2"]["inputs"]["filename_prefix"]="standard-masked"
+                    masked=submit(graph,"standard-masked")
+                    with Image.open(img2img) as a, Image.open(masked) as b:
+                        assert ImageChops.difference(a.convert("RGB"),b.convert("RGB")).getbbox() is not None
+                    print("Standard VAEEncode/SetLatentNoiseMask graphs succeeded",flush=True)
                 if args.compare_resident:
                     graph["100"]["inputs"]["resident_mib"]=args.resident_mib
                     graph["2"]["inputs"]["filename_prefix"]="resident-comfy"

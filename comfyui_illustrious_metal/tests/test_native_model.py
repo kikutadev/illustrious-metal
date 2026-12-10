@@ -73,6 +73,62 @@ class NativeModelTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"Unsupported CLIP"):
                 native.apply_clip_loras(original,[("bad",.5,.25)])
 
+    def test_native_key_discovery_is_scoped(self):
+        stub=types.SimpleNamespace(model_lora_keys_unet=lambda model,key_map:dict(key_map,ordinary="ordinary.weight"))
+        old=getattr(comfy,"lora",None)
+        comfy.lora=stub
+        try:
+            with patch.dict(sys.modules,{"comfy":comfy}):
+                native.install_native_lora_keys()
+                hook=stub.model_lora_keys_unet
+                native.install_native_lora_keys()
+                self.assertIs(hook,stub.model_lora_keys_unet)
+                key="diffusion_model.input_blocks.0.0.weight"
+                model=types.SimpleNamespace(diffusion_model=native.NativeDiffusion(),native_weight_shapes={key:(2,3,1,1)})
+                result=hook(model,{"existing":"existing.weight"})
+                self.assertEqual(result["lora_unet_input_blocks_0_0"],key)
+                self.assertEqual(result["diffusion_model.input_blocks.0.0"],key)
+                self.assertEqual(result["existing"],"existing.weight")
+                self.assertEqual(hook(object(),{}),{"ordinary":"ordinary.weight"})
+                self.assertEqual(sum(p.numel() for p in model.diffusion_model.parameters()),0)
+        finally:
+            comfy.lora=old
+
+    def test_native_lora_export_and_rejection(self):
+        from safetensors.torch import load_file
+        import tempfile
+        class LoRAAdapter:
+            def __init__(self,weights): self.weights=weights
+        key="diffusion_model.input_blocks.0.0.weight"
+        up=torch.arange(2,dtype=torch.float16).reshape(2,1,1,1)
+        down=torch.ones(1,3,1,1,dtype=torch.float16)
+        p=LoRAAdapter((up,down,2,None,None,None))
+        shapes={key:(2,3,1,1)}
+        with patch.dict(sys.modules,{"comfy.weight_adapter.lora":types.SimpleNamespace(LoRAAdapter=LoRAAdapter)}):
+            accepted,tensors=native.collect_native_lora({key:p,"clip.weight":object()},shapes,-.5,1)
+            self.assertEqual(accepted,[key])
+            self.assertEqual(len(tensors),3)
+            self.assertEqual(native.collect_native_lora({key:p},shapes,0,1),([key],{}))
+            for bad in (object(),LoRAAdapter((up,down,2,None,torch.ones(1),None)),LoRAAdapter((up,down[:,:,:,:0],2,None,None,None))):
+                with self.assertRaises(ValueError):
+                    native.collect_native_lora({key:bad},shapes,.5,1)
+            with self.assertRaises(ValueError):
+                native.collect_native_lora({key:p},shapes,float("nan"),1)
+            with self.assertRaises(ValueError):
+                native.collect_native_lora({key:p},shapes,.5,.9)
+        first=types.SimpleNamespace(get_attachment=lambda key:((-.5,tensors),))
+        second=types.SimpleNamespace(get_attachment=lambda key:())
+        with native.patched_command(["engine","unet-server","checkpoint"],first) as cmd:
+            path=Path(cmd[4])
+            self.assertTrue(path.is_file())
+            self.assertEqual(cmd[5:],["--lora-scale","-0.5","--lora-clip-scale","0"])
+            stored=load_file(str(path))
+            self.assertEqual(set(stored),set(tensors))
+            self.assertTrue(all(torch.equal(stored[k],v) for k,v in tensors.items()))
+        self.assertFalse(path.exists())
+        with native.patched_command(["engine"],second) as cmd:
+            self.assertEqual(cmd,["engine"])
+
     def test_child_failure_and_interruption_cleanup(self):
         predictor=native.Predictor([sys.executable,"-c","import sys;print('startup error',file=sys.stderr);sys.exit(2)"])
         with self.assertRaises((RuntimeError,EOFError)):
