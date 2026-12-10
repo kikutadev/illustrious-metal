@@ -42,6 +42,51 @@ fn read_f32(input: &mut impl Read, count: usize) -> Result<Vec<f32>> {
     );
     Ok(out)
 }
+// Small exact-match LRU. Slot identity is assigned only after comparison,
+// never inferred from a potentially colliding hash or a reshaped batch.
+struct ContextSlots {
+    slots: Vec<Option<(usize, Vec<f32>, u64)>>,
+    clock: u64,
+}
+impl ContextSlots {
+    fn new(capacity: usize) -> Self {
+        Self {
+            slots: vec![None; capacity],
+            clock: 0,
+        }
+    }
+    fn select(&mut self, batch: usize, context: &[f32]) -> (u64, bool) {
+        self.clock += 1;
+        let hit = self.slots.iter().position(|s| {
+            s.as_ref().is_some_and(|(b, c, _)| {
+                *b == batch
+                    && c.len() == context.len()
+                    && c.iter()
+                        .zip(context)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+            })
+        });
+        let slot = hit.unwrap_or_else(|| {
+            self.slots
+                .iter()
+                .position(Option::is_none)
+                .unwrap_or_else(|| {
+                    self.slots
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, s)| s.as_ref().unwrap().2)
+                        .unwrap()
+                        .0
+                })
+        });
+        if let Some(i) = hit {
+            self.slots[i].as_mut().unwrap().2 = self.clock;
+        } else {
+            self.slots[slot] = Some((batch, context.to_vec(), self.clock));
+        }
+        (slot as u64, hit.is_some())
+    }
+}
 pub(crate) fn run(args: &[String]) -> Result<()> {
     let path = args
         .first()
@@ -49,13 +94,18 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     // Fixed streaming kernel policy; only native U-Net LoRA is accepted.
     let opts = Options::parse(&args[1..])?;
     let mut config = SessionConfig::new(crate::Preset::Stream)?.direct_reads(1, 0)?;
+    let slots: usize = opts.get("--kv-contexts").unwrap_or("1").parse()?;
+    ensure!((1..=2).contains(&slots), "kv-contexts must be 1 or 2");
     // Reject all ordinary render options rather than silently ignoring them.
     ensure!(
         args[1..]
             .iter()
             .filter(|s| s.starts_with("--"))
-            .all(|s| matches!(s.as_str(), "--lora" | "--lora-scale" | "--lora-clip-scale")),
-        "unet-server only supports adapter options"
+            .all(|s| matches!(
+                s.as_str(),
+                "--lora" | "--lora-scale" | "--lora-clip-scale" | "--kv-contexts"
+            )),
+        "unet-server only supports adapter options and --kv-contexts"
     );
     for (p, m, c) in opts.loras {
         let m = m.unwrap_or(1.);
@@ -72,7 +122,9 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let mut output = io::stdout().lock();
     output.write_all(b"ready\n")?;
     output.flush()?;
-    let mut previous_context: Option<(usize, Vec<f32>)> = None;
+    let mut contexts = ContextSlots::new(slots);
+    let mut context_hits = 0u64;
+    let mut context_misses = 0u64;
     loop {
         let mut line = Vec::new();
         if input.by_ref().take(4096).read_until(b'\n', &mut line)? == 0 {
@@ -101,18 +153,18 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         let x = read_f32(&mut input, n)?;
         let context = read_f32(&mut input, req.batch * req.tokens * 2048)?;
         let adm = read_f32(&mut input, req.batch * 2816)?;
-        // Bound cached K/V to one exact context layout. In particular, alternating
-        // regions, prompts, or batch layouts cannot grow the cache without limit.
-        if !previous_context.as_ref().is_some_and(|(b, c)| {
-            *b == req.batch
-                && c.len() == context.len()
-                && c.iter()
-                    .zip(&context)
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
-        }) {
-            model.state.kv_cache.borrow_mut().clear();
-            previous_context = Some((req.batch, context.clone()));
+        let (slot, hit) = contexts.select(req.batch, &context);
+        if hit {
+            context_hits += 1;
+        } else {
+            context_misses += 1;
+            model
+                .state
+                .kv_cache
+                .borrow_mut()
+                .retain(|(_, id), _| *id != slot);
         }
+        model.state.context_id.set(slot);
         let result = objc::rc::autoreleasepool(|| -> Result<Vec<f32>> {
             model.weights.begin_step()?;
             let x = model.g.upload(&x, req.height * req.batch, req.width, 4)?;
@@ -129,12 +181,30 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         output.flush()?;
     }
     model.g.flush()?;
+    eprintln!(
+        "predictor context hits={context_hits} misses={context_misses} sampled_metal_peak_bytes={}",
+        model.g.peak_bytes()
+    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn context_slots_compare_bits_batch_and_evict_lru() {
+        let mut c = ContextSlots::new(2);
+        assert_eq!(c.select(1, &[1., 0.]), (0, false));
+        assert_eq!(c.select(1, &[1., -0.]), (1, false));
+        assert_eq!(c.select(1, &[1., 0.]), (0, true));
+        assert_eq!(c.select(2, &[1., 0.]), (1, false));
+        assert_eq!(c.select(1, &[1., 0.]), (0, true));
+        assert_eq!(c.select(1, &[1., -0.]), (1, false));
+        let mut c = ContextSlots::new(1);
+        assert_eq!(c.select(1, &[1.]), (0, false));
+        assert_eq!(c.select(1, &[2.]), (0, false));
+        assert_eq!(c.select(1, &[1.]), (0, false));
+    }
     #[test]
     fn protocol_validation() {
         let mut r = Request {

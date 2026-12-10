@@ -47,6 +47,32 @@ class NativeModelTests(unittest.TestCase):
             self.assertIsNone(predictor.child)
             self.assertEqual(child.poll(),0)
 
+    def test_clip_lora_chain_zero_independent_strength_and_missing_target(self):
+        class Clip:
+            cond_stage_model=object()
+            def __init__(self,applied=()): self.applied=applied
+            def clone(self): return Clip(self.applied)
+            def add_patches(self,patches,strength):
+                self.applied+=((patches,strength),)
+                return list(patches)
+        te="lora_te1_text_model_encoder_layers_0_mlp_fc1"
+        tensors={te+".lora_up.weight":1,te+".lora_down.weight":2,"lora_unet_example.lora_up.weight":3}
+        def mapped(data,key_map):
+            self.assertTrue(all(k.startswith(te+".") for k in data))
+            return {"clip_l.weight":7}
+        comfy.lora=types.SimpleNamespace(model_lora_keys_clip=lambda *a:{te:"clip_l.weight"},load_lora=mapped)
+        comfy.utils=types.SimpleNamespace(load_torch_file=lambda *a,**k:tensors)
+        with patch.dict(sys.modules,{"comfy":comfy}):
+            original=Clip()
+            result=native.apply_clip_loras(original,[("first",.4,0),("second",.5,.25),("third",.7)])
+            self.assertEqual(original.applied,())
+            self.assertEqual([s for _,s in result.applied],[.25,.7])
+            with self.assertRaisesRegex(ValueError,"finite"):
+                native.apply_clip_loras(original,[("bad",.5,float("nan"))])
+            comfy.lora.model_lora_keys_clip=lambda *a:{}
+            with self.assertRaisesRegex(ValueError,"Unsupported CLIP"):
+                native.apply_clip_loras(original,[("bad",.5,.25)])
+
     def test_child_failure_and_interruption_cleanup(self):
         predictor=native.Predictor([sys.executable,"-c","import sys;print('startup error',file=sys.stderr);sys.exit(2)"])
         with self.assertRaises((RuntimeError,EOFError)):

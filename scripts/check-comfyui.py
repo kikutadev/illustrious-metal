@@ -25,6 +25,8 @@ def main():
     parser.add_argument("--width", type=int, default=768)
     parser.add_argument("--height", type=int, default=1024)
     parser.add_argument("--steps", type=int, default=12)
+    parser.add_argument("--sampler", default="dpmpp_2m")
+    parser.add_argument("--scheduler", default="karras")
     parser.add_argument("--mps", action="store_true", help="Also render an ordinary ComfyUI KSampler graph (seed matched, not noise matched)")
     parser.add_argument("--edit", action="store_true", help="Test a masked edit and verify exact outside-mask pixels")
     parser.add_argument("--shared", action="store_true", help="Use shared standard NOISE/SIGMAS/LATENT and compare native and MPS samplers")
@@ -194,19 +196,22 @@ def main():
                         "103":{"class_type":"CLIPTextEncode","inputs":{"clip":["102",1],"text":profile["prompt"]}},
                         "104":{"class_type":"CLIPTextEncode","inputs":{"clip":["102",1],"text":profile["negative_prompt"]}},
                         "105":{"class_type":"EmptyLatentImage","inputs":{"width":args.width,"height":args.height,"batch_size":1}},
-                        "106":{"class_type":"KSampler","inputs":{"model":["101",0],"positive":["103",0],"negative":["104",0],"latent_image":["105",0],"seed":391803,"steps":args.steps,"cfg":5,"sampler_name":"dpmpp_2m","scheduler":"karras","denoise":1}},
+                        "106":{"class_type":"KSampler","inputs":{"model":["101",0],"positive":["103",0],"negative":["104",0],"latent_image":["105",0],"seed":391803,"steps":args.steps,"cfg":5,"sampler_name":args.sampler,"scheduler":args.scheduler,"denoise":1}},
                         "107":{"class_type":"VAEDecode","inputs":{"samples":["106",0],"vae":["100",2]}}
                     })
                     if args.native_checkpoint:
-                        graph["100"]={"class_type":"IllustriousMetalCheckpoint","inputs":{"checkpoint":checkpoint.name,"loras":["3",0]}}
+                        graph["100"]={"class_type":"IllustriousMetalCheckpoint","inputs":{"checkpoint":checkpoint.name,"loras":[str(len(adapters)+2),0]}}
                         del graph["101"]
+                        del graph["102"]
                         graph["106"]["inputs"]["model"]=["100",0]
-                        graph["102"]["inputs"]["model"]=["100",0]
-                    graph["3"]["inputs"]["strength_clip"]=0.0
+                        graph["103"]["inputs"]["clip"]=["100",1]
+                        graph["104"]["inputs"]["clip"]=["100",1]
+                    else:
+                        graph["3"]["inputs"]["strength_clip"]=0.0
                     graph["2"]["inputs"]["images"]=["107",0]
                     del graph["1"]
-                    if len(adapters)!=1:
-                        raise ValueError("Native MODEL test requires one adapter")
+                    if not args.native_checkpoint and len(adapters)!=1:
+                        raise ValueError("Native MODEL wrapper test requires one adapter")
                 native = submit(graph, "native")
                 if args.refine:
                     from PIL import Image
@@ -249,7 +254,7 @@ def main():
                         "4":{"class_type":"CLIPTextEncode","inputs":{"text":profile["prompt"],"clip":["1",1]}},
                         "5":{"class_type":"CLIPTextEncode","inputs":{"text":profile["negative_prompt"],"clip":["1",1]}},
                         "6":{"class_type":"EmptyLatentImage","inputs":{"width":args.width,"height":args.height,"batch_size":1}},
-                        "7":{"class_type":"KSampler","inputs":{"model":["1",0],"positive":["4",0],"negative":["5",0],"latent_image":["6",0],"seed":391803,"steps":args.steps,"cfg":5,"sampler_name":"dpmpp_2m","scheduler":"karras","denoise":1}},
+                        "7":{"class_type":"KSampler","inputs":{"model":["1",0],"positive":["4",0],"negative":["5",0],"latent_image":["6",0],"seed":391803,"steps":args.steps,"cfg":5,"sampler_name":args.sampler,"scheduler":args.scheduler,"denoise":1}},
                         "8":{"class_type":"VAEDecode","inputs":{"samples":["7",0],"vae":["1",2]}}
                     }
                     model, clip = ["1",0], ["1",1]

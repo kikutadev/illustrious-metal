@@ -36,6 +36,7 @@ const VALUES: &[&str] = &[
     "--init-latent",
     "--initial-noise",
     "--latent-checkpoint-every",
+    "--kv-contexts",
     "--mac-budget",
     "--mask",
     "--lora",

@@ -1,6 +1,7 @@
 """Experimental standard MODEL wrapper for the native SDXL epsilon predictor."""
 import contextlib
 import json
+import math
 import os
 import select
 from pathlib import Path
@@ -160,7 +161,33 @@ class NativeDiffusion(torch.nn.Module):
         return WrapperExecutor.new_class_executor(missing,self,wrappers).execute(x,timesteps,context,y,control,options,**kwargs)
 
 
-def load_native_checkpoint(checkpoint, command, embedding_directory):
+def apply_clip_loras(clip, loras):
+    """Use ComfyUI's CLIP patches; native U-Net consumes the same adapter files."""
+    from comfy import lora, utils
+    key_map = lora.model_lora_keys_clip(clip.cond_stage_model, {})
+    for path, model_strength, *strengths in loras or ():
+        strength = strengths[0] if strengths and strengths[0] is not None else model_strength
+        if not math.isfinite(strength) or abs(strength)>3:
+            raise ValueError("CLIP LoRA strength must be finite and between -3 and 3")
+        if strength == 0:
+            continue
+        tensors = utils.load_torch_file(str(path), safe_load=True)
+        text = {k: v for k, v in tensors.items() if k.startswith(("lora_te1_", "lora_te2_"))}
+        if not text:
+            continue
+        stems = {k.split(".", 1)[0] for k in text}
+        if any(stem not in key_map for stem in stems):
+            raise ValueError("Unsupported CLIP LoRA target")
+        patches = lora.load_lora(text, key_map)
+        if set(patches) != {key_map[stem] for stem in stems}:
+            raise ValueError("Incomplete CLIP LoRA mapping")
+        clip = clip.clone()
+        if set(clip.add_patches(patches, strength)) != set(patches):
+            raise ValueError("Incomplete CLIP LoRA application")
+    return clip
+
+
+def load_native_checkpoint(checkpoint, command, embedding_directory, loras=None):
     from comfy import model_base, model_detection, supported_models, sd, model_patcher
     from safetensors import safe_open
     # Use meta tensors for diffusion shape detection, never materialize the
@@ -205,4 +232,4 @@ def load_native_checkpoint(checkpoint, command, embedding_directory):
     del weights
     if sum(p.numel() for p in model.diffusion_model.parameters())!=0:
         raise RuntimeError("Native loader unexpectedly instantiated UNet weights")
-    return wrap_model(patcher,checkpoint,command),clip,vae
+    return wrap_model(patcher,checkpoint,command),apply_clip_loras(clip,loras),vae

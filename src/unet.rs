@@ -232,7 +232,7 @@ impl Model<'_> {
                 && x.w % 4 == 0,
             "SDXL inputs"
         );
-        if self.options.attention.kv {
+        if self.options.attention.kv && adm_override.is_none() {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             for v in context {

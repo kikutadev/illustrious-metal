@@ -443,11 +443,11 @@ class IllustriousMetalEdit(IllustriousMetalGenerate):
                              init_image=image, mask=mask, denoise=denoise)
 
 
-def _predictor_command(checkpoint,loras):
+def _predictor_command(checkpoint,loras,apply_clip=False):
     binary,_ = _engine()
     command=[str(binary),"unet-server",str(checkpoint)]
     for path,strength,*clip in loras or ():
-        if (clip[0] if clip and clip[0] is not None else strength)!=0:
+        if not apply_clip and (clip[0] if clip and clip[0] is not None else strength)!=0:
             raise ValueError("Apply CLIP LoRA upstream; native strength_clip must be zero")
         command.extend(["--lora",str(path),"--lora-scale",str(strength),"--lora-clip-scale","0"])
     return command
@@ -470,7 +470,7 @@ class IllustriousMetalCheckpoint:
     def load(self,checkpoint,loras=None):
         from .native_model import load_native_checkpoint
         path=folder_paths.get_full_path_or_raise("checkpoints",checkpoint)
-        return load_native_checkpoint(path,_predictor_command(path,loras),folder_paths.get_folder_paths("embeddings"))
+        return load_native_checkpoint(path,_predictor_command(path,loras,apply_clip=True),folder_paths.get_folder_paths("embeddings"),loras)
 
 
 class IllustriousMetalModel:
