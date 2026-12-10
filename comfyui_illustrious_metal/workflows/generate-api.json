@@ -1,0 +1,27 @@
+{
+  "1": {
+    "class_type": "IllustriousMetalGenerate",
+    "inputs": {
+      "checkpoint": "wai-v17.safetensors",
+      "positive": "masterpiece, best quality, adult woman, silver hair, blue eyes, gentle smile, clean lineart, soft afternoon light",
+      "negative": "worst quality, low quality, bad anatomy, bad hands, watermark, text",
+      "width": 1024,
+      "height": 1536,
+      "seed": 607312,
+      "steps": 20,
+      "cfg": 6,
+      "sampler": "dpmpp_2m",
+      "scheduler": "karras"
+    }
+  },
+  "2": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "1",
+        0
+      ],
+      "filename_prefix": "illustrious-metal"
+    }
+  }
+}

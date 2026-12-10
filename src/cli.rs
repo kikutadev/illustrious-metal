@@ -11,13 +11,20 @@ use std::time::Instant;
 pub(super) fn run() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     if a.len() <= 3 && a.last().is_some_and(|x| x == "--help" || x == "-h") {
-        println!("Illustrious Metal — local SDXL inference on Apple Silicon\n\nCommands:\n  render CHECKPOINT PROFILE WIDTH HEIGHT OUTPUT_PREFIX --tokenizer DIR\n  render-batch CHECKPOINT JOBS.json --tokenizer DIR\n  encode CHECKPOINT INPUT.png WIDTH HEIGHT OUTPUT_PREFIX\n  merge-lora BASE ADAPTER OUTPUT STRENGTH\n\nGeneration: --preset stream|resident --steps N --sampler euler|euler_ancestral|dpmpp_2m --scheduler normal|karras|ays|trailing --cfg N --seed N --prompt TEXT --negative TEXT\nLoRA: repeat --lora FILE --lora-scale N (default 1)\nEditing: --init-image PNG --init-latent F32 --strength N --mask PNG --region x,y,w,h\nBatch: --keep-weights --reuse-text\nAdvanced kernel and experimental controls: --help-kernels");
+        println!("Illustrious Metal — local SDXL inference on Apple Silicon\n\nCommands:\n  render CHECKPOINT PROFILE WIDTH HEIGHT OUTPUT_PREFIX --tokenizer DIR\n  render-batch CHECKPOINT JOBS.json --tokenizer DIR\n  encode CHECKPOINT INPUT.png WIDTH HEIGHT OUTPUT_PREFIX\n  merge-lora BASE ADAPTER OUTPUT STRENGTH\n  inspect-lora BASE ADAPTER [STRENGTH]\n\nGeneration: --preset stream|resident --steps N --sampler euler|euler_ancestral|dpmpp_2m --scheduler normal|karras|ays|trailing --cfg N --seed N --prompt TEXT --negative TEXT\nLoRA: repeat --lora FILE --lora-scale N (default 1)\nEditing: --init-image PNG --init-latent F32 --strength N --mask PNG --region x,y,w,h\nBatch: --keep-weights --reuse-text\nAdvanced kernel and experimental controls: --help-kernels");
 
         println!("Diagnostics and benchmarks: microbench, clip, conv, unet, vae");
         return Ok(());
     }
     if a.len() <= 3 && a.last().is_some_and(|x| x == "--help-kernels") {
         println!("Optimization switches: --cfg-batch --batch-grid --fuse-qkv --direct-qkv --half-linear --half-skips --half-norm --half-attention --narrow-gemv --vae-lowmem --gpu-pack --direct-weight-read --weight-read-threads 1..8 --weight-prefetch-mib N --winograd --wg-batch --wg-rows N --wg-tile 2|4 --vae-wg-up --vae-wg4 --vae-residual-fused --vae-norm-fused --wg-aligned --ff-half --gemm-k N --gemm-aligned --attn-half-out --attn-exp2 --qkv-half --qkv-head --qkv-shared --gemm-shape --cross80 --cross-exact --attn-aligned --attn-k 0|32|64 --attn-head --attn-float --attn-vector --attn-jmajor --attn-q 32|64 --ffn-fused --ffn-tile 0..9 --ffn-budget N --ffn-residual --ffn-swizzle 1|2|4 --ffn-split 0|16|32|64 --ffn-down-n 0|32|64 --ffn-down-k 16|32|64 --ffn-down-tile 0|1|2|4|5 --proj-half-norm --proj-residual --half-spatial-residual --spatial-out-fused --proj-n 32|64 --proj-budget N --deep-cache N --arena-mib N --scratch-reuse --vae-compact --flash --flash-fragments --specialized --fragments --kv-cache --resident | --resident-mib N --queue-depth N --batch-commands N --batch-mib N --shared-encoder --dependency-barriers --gpu-timing --kernel-timing --fast-math --attn-rows N. Experimental switches are opt-in; benchmark before choosing defaults.\nSampling experiments: --gpu-sampler --latent-checkpoint-every N --schedule JSON --cfg-skip 6,8 --ffn-reuse 6,8 --ffn-merge-group 4|8 --ffn-merge-steps 7,8 --ffn-merge-fused --ffn-merge-ranked --spatial-reuse 8 --spatial-threshold N");
+        return Ok(());
+    }
+    if a.get(1).map(String::as_str) == Some("inspect-lora") {
+        ensure!(a.len() == 4 || a.len() == 5, "inspect-lora BASE ADAPTER [STRENGTH]");
+        let strength = a.get(4).map(|x| x.parse()).transpose()?.unwrap_or(1.0);
+        let report = crate::lora::inspect_lora(&a[2], &a[3], strength)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
     if a.get(1).map(String::as_str) == Some("merge-lora") {

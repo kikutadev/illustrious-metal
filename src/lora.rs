@@ -378,6 +378,41 @@ pub(crate) fn fold_adapters(
     Ok((overlay, json!(reports)))
 }
 
+/// Validate every adapter tensor against the exact checkpoint without a GPU or merge.
+pub(crate) fn inspect_lora(base_path: &str, adapter_path: &str, strength: f32) -> Result<serde_json::Value> {
+    let base_file = fs::File::open(base_path)?;
+    let adapter_file = fs::File::open(adapter_path)?;
+    // As with inference, both input files must remain immutable while mapped.
+    let base = unsafe { Mmap::map(&base_file)? };
+    let adapter = unsafe { Mmap::map(&adapter_file)? };
+    let st = SafeTensors::deserialize(&base)?;
+    let ad = SafeTensors::deserialize(&adapter)?;
+    let jobs = adapter_jobs(&st, &ad, strength)?;
+    let mut unet = 0;
+    let mut clip_l = 0;
+    let mut clip_g = 0;
+    for (target, ..) in &jobs {
+        if target.starts_with("model.diffusion_model.") {
+            unet += 1;
+        } else if target.starts_with("conditioner.embedders.0.") {
+            clip_l += 1;
+        } else if target.starts_with("conditioner.embedders.1.") {
+            clip_g += 1;
+        }
+    }
+    Ok(json!({
+        "adapter_tensors": ad.names().len(),
+        "targets": jobs.len(),
+        "unet_targets": unet,
+        "clip_l_targets": clip_l,
+        "clip_g_targets": clip_g,
+        "min_rank": jobs.iter().map(|j| j.6).min(),
+        "max_rank": jobs.iter().map(|j| j.6).max(),
+        "strength": strength,
+        "validation": "tensor_mapping_shapes_dtypes_alpha_only"
+    }))
+}
+
 /// Merge a supported Kohya SDXL LoRA into a new FP16 checkpoint.
 /// The destination must not exist. The input files are never modified.
 ///

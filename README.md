@@ -10,6 +10,12 @@ High-resolution character illustration, batch generation and masked refinement f
 
 [Benchmark conditions and measurements](docs/ROADMAP.md#unmodified-mlx-baseline)
 
+## ComfyUI (experimental)
+
+Use the [ComfyUI custom nodes](comfyui_illustrious_metal/README.md) to run native Metal generation, chain LoRAs and connect the IMAGE output to standard ComfyUI image nodes. This is a whole-image CLI bridge; standard MODEL/CLIP/KSampler interchangeability is not yet supported.
+
+Before rendering a real adapter, optionally check tensor compatibility with `target/release/illustrious-metal inspect-lora CHECKPOINT ADAPTER 0.5`. The [first gallery recipe](examples/gallery-portrait.json) and [validation status](docs/ROADMAP.md#initial-integration-and-real-adapter-preflight-2026-12-10) are available; rendered gallery examples are pending visual review.
+
 ## Build and generate
 
 Requires macOS on Apple Silicon, Rust/Cargo and the macOS command-line developer tools. Tested on M1 Max.

@@ -11,6 +11,12 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - Build a public gallery of original, visually reviewed generated art with reproducible prompts and settings, not copies of private reference images or model weights. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
+## Initial integration and real adapter preflight (2026-12-10)
+
+- Experimental ComfyUI generation/LoRA nodes and workflow examples implemented; four Python bridge tests pass with stubs. Real ComfyUI execution is not yet verified.
+- `inspect-lora CHECKPOINT ADAPTER [STRENGTH]` checks mapping, shapes, dtypes and alpha without GPU allocation. WAI v17 + [Detail Tweaker XL](https://civitai.com/models/122359?modelVersionId=135867) (`add-detail-xl.safetensors`, SHA256 `0d9bd1b873a7863e128b4672e3e245838858f71469a3cec58123c16c06f83bd7`, [download mirror revision](https://huggingface.co/LarryAIDraw/add-detail-xl/tree/2f6f1f54189cf71abd1870c6ed8ee35903446218)): all 2958 adapter tensors mapped to 986 rank-16 targets (722 U-Net, 72 CLIP-L, 192 CLIP-G). This is a structural preflight, not an image-quality or GPU-render result.
+- Initial original portrait recipe: `examples/gallery-portrait.json`, WAI v17 FP16, 1024×1280, DPM++ 2M Karras, 12 steps, CFG 6, seed 607312; baseline and adapter scale 0.5. Use the stream and VAE flags from README. Visual comparison and public image gallery remain release gates.
+
 ## Native LoRA
 
 Implemented 2026-12-10: native session overlays with conventional Kohya U-Net and CLIP-L/G adapters, independent scales, FP32 accumulation and FP16 weight storage. No merged checkpoint required. All 43 Rust tests passed including CPU/Metal merge comparisons. Real WAI v17 checkpoint, 256×256/2 steps, synthetic rank-2 adapters targeting U-Net and CLIP: zero-scale latent byte-identical to baseline; single and combined adapters changed latents. Reproduce with scripts/check-lora-render.py. Real style LoRAs and high-resolution art quality still need evaluation; unsupported formats fail explicitly.
