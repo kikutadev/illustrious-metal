@@ -11,9 +11,9 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - Publish original artwork only after the owner has explicitly marked that exact image Like in Stock. AI scores, technical success and absence of a rejection are not approval. Keep all other candidates local. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
-## Current pass: ComfyUI compatibility and exact-output improvement
+## Current pass: standard ComfyUI workflows and broader results
 
-Withdraw both unliked images immediately. Next, perform ten evidence-led investigate/change/retest cycles on ComfyUI compatibility and native inference, with real adapter and sampler tests, matched outputs and timings; retain only verified improvements. Study high-scoring owner-rated images and existing prompt-data, compare our Anima and P-Image engines, and register new originals and independent AI reviews in Stock. Publication requires the exact image to have owner Like.
+Prioritize distinct user-facing improvements rather than counting parameter sweeps as separate achievements. Investigate standard LoRA Loader integration without a duplicate PyTorch UNet, safe clone/patch semantics, normal image-to-image and masked KSampler graphs, additional sampler and conditioning paths, and full-resolution performance. Validate real adapters and existing sibling-engine techniques, register independently reviewed original artwork in the local artwork library, and publish only exact owner-liked originals. Record failed hypotheses as such; never claim compatibility from structural inspection alone.
 
 ## Predictor residency and iterative exact-output qualification — 2026-12-11
 
