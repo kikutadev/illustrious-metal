@@ -14,7 +14,7 @@ High-resolution character illustration, batch generation and masked refinement f
 
 Use the [ComfyUI custom nodes](comfyui_illustrious_metal/README.md) to run native Metal generation, chain LoRAs, and edit standard IMAGE/MASK inputs. Actual ComfyUI 0.37.0 graphs verified generation, two real LoRAs, SaveImage, and exact outside-mask pixels. [Import a two-LoRA workflow](comfyui_illustrious_metal/workflows/generate-loras.json). This is a whole-image CLI bridge; standard MODEL/CLIP/KSampler interchangeability is not yet supported.
 
-Before rendering a real adapter, optionally check tensor compatibility with `target/release/illustrious-metal inspect-lora CHECKPOINT ADAPTER 0.5`. The [gallery](gallery/README.md) contains real renders with four adapters, paired no-LoRA/LoRA examples, a two-adapter comparison with standard ComfyUI/MPS, and reproducible prompts. The file-backed LoRA overlay reduced peak physical footprint from 8.60 to 3.16 GiB on a matched 1024×1280, 20-step render, with identical PNG and latent hashes. [Validation details](docs/ROADMAP.md#iterative-validation--2026-12-11).
+Before rendering a real adapter, optionally check tensor compatibility with `target/release/illustrious-metal inspect-lora CHECKPOINT ADAPTER 0.5`. The example image gallery has been withdrawn. Real renders with four adapters and a two-adapter ComfyUI/MPS comparison are technical validation only; see the roadmap. The file-backed LoRA overlay reduced peak physical footprint from 8.60 to 3.16 GiB on a matched 1024×1280, 20-step render, with identical PNG and latent hashes. [Validation details](docs/ROADMAP.md#iterative-validation--2026-12-11).
 
 ## Build and generate
 
