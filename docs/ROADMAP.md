@@ -11,6 +11,10 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - Publish original artwork only after the owner has explicitly marked that exact image Like in Stock. AI scores, technical success and absence of a rejection are not approval. Keep all other candidates local. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
+## Current pass: complete standard LoRA loading
+
+Use the strict standard loader boundary established in Anima/P-Image for SDXL without losing separate CLIP-L/G strengths. Normalize supported ordinary adapter pairs, reject duplicate and unmapped factors before Comfy can silently drop them, and preserve MODEL-only semantics for recognized text factors. Qualify all installed ordinary adapters through real standard ComfyUI MODEL/CLIP loading. Compare a fresh original scene with detail/lighting adapters and keep it in private Stock until exact owner Like. The previously missing P-Image Q4 components have been restored and the standard KSampler path verified in its own repository.
+
 ## Current pass: native LoRA planning and combined workflow qualification
 
 Separate CPU-only adapter mapping/validation, GPU folding, and file-backed storage; use named merge jobs instead of positional tuples. Preserve target order, per-adapter rounding, and exact output. Qualify standard ComfyUI LoRA Loader with active ControlLoRA against the custom chain, including zero-strength identity. Keep artwork private unless explicitly owner-liked.
