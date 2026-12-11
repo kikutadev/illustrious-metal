@@ -139,7 +139,8 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             "--kv-contexts",
             "--resident-mib",
             "--weight-read-threads",
-            "--weight-prefetch-mib"
+            "--weight-prefetch-mib",
+            "--control-overlay"
         ]),
         "unsupported unet-server option"
     );
@@ -153,6 +154,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     )?;
     config.weights.resident_limit = resident as u64 * 1048576;
     config.weights.resident = resident > 0;
+    let control_overlay = opts.get("--control-overlay").map(str::to_owned);
     for (p, m, c) in opts.loras {
         let m = m.unwrap_or(1.);
         ensure!(
@@ -164,6 +166,11 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let ckpt = unsafe { Checkpoint::open(path)? };
     let session = Session::new_scoped(&ckpt, config, false)?;
     let model = session.model();
+    if let Some(path) = control_overlay {
+        let bytes = model.weights.export_control_overlay(&path)?;
+        eprintln!("control_overlay_bytes={bytes}");
+    }
+
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     output.write_all(b"ready\n")?;

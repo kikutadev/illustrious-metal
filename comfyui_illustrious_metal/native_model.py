@@ -16,20 +16,16 @@ import torch
 import comfy.model_management as model_management
 
 
-def check_control_models(conds, native_only, command=()):
+def check_control_models(conds, native_only):
     if not native_only:
         return []
     from comfy.controlnet import ControlLora
-    patched=any(arg=="--lora-scale" and float(command[i+1])!=0
-                for i,arg in enumerate(command))
     found={}
     for group in conds.values():
         for entry in group:
             control=entry.get("control")
             while control is not None:
                 if isinstance(control,ControlLora):
-                    if patched:
-                        raise ValueError("ControlLoRA with a patched native base U-Net is unsupported; use model strength zero or a full ControlNet")
                     found[id(control)]=control
                 control=getattr(control,"previous_controlnet",None)
     return list(found.values())
@@ -73,14 +69,19 @@ def install_control_lora_source():
             return original(control,model,percent_to_timestep_function)
         prefix="model.diffusion_model."
         device=model_management.get_torch_device()
-        with safe_open(model.native_checkpoint,framework="pt",device="cpu") as f:
+        with contextlib.ExitStack() as stack:
+            f=stack.enter_context(safe_open(model.native_checkpoint,framework="pt",device="cpu"))
+            overlay_path=getattr(model,"native_control_overlay",None)
+            overlay=stack.enter_context(safe_open(overlay_path,framework="pt",device="cpu")) if overlay_path else None
+            modified=set(overlay.keys()) if overlay is not None else set()
             class SharedWeights:
                 def __iter__(self):
                     return (k[len(prefix):] for k in f.keys()
                             if k.startswith(prefix) and k[len(prefix):].startswith(
                                 ("input_blocks.","middle_block.","time_embed.","label_emb.")))
                 def __getitem__(self,key):
-                    return f.get_tensor(prefix+key).to(device=device,dtype=model.get_dtype())
+                    tensor=overlay.get_tensor(key) if key in modified else f.get_tensor(prefix+key)
+                    return tensor.to(device=device,dtype=model.get_dtype())
                 def state_dict(self):
                     return self
 
@@ -92,6 +93,25 @@ def install_control_lora_source():
             return original(control,ControlSource(),percent_to_timestep_function)
     pre_run._illustrious_native_source=True
     ControlLora.pre_run=pre_run
+
+
+@contextlib.contextmanager
+def control_overlay_command(command,model,controls):
+    if not controls or not any(arg=="--lora-scale" and float(command[i+1])!=0
+                               for i,arg in enumerate(command)):
+        yield command
+        return
+    with tempfile.TemporaryDirectory(prefix="illustrious-control-overlay-") as tmp:
+        path=str(Path(tmp)/"shared.safetensors")
+        previous=getattr(model,"native_control_overlay",None)
+        model.native_control_overlay=path
+        try:
+            yield [*command,"--control-overlay",path]
+        finally:
+            if previous is None:
+                del model.native_control_overlay
+            else:
+                model.native_control_overlay=previous
 
 
 def control_entries(control, batch, height, width):
@@ -272,6 +292,20 @@ def install_native_lora_keys():
                 stem=key[len("diffusion_model."):-len(".weight")]
                 result["lora_unet_"+stem.replace(".","_")]=key
                 result[key[:-len(".weight")]]=key
+            # Comfy's SDXL key map primarily exposes older processor aliases.
+            # Accept ordinary modern PEFT/Diffusers paths on the native MODEL.
+            for alias,target in list(result.items()):
+                if not isinstance(target,str) or target not in model.native_weight_shapes:
+                    continue
+                if alias.startswith("unet.") or alias.startswith("diffusion_model."):
+                    plain=alias.replace(".processor.",".")
+                    if plain.endswith(".to_out"):
+                        plain+=".0"
+                    result[plain]=target
+                    result["base_model.model."+plain]=target
+                    if plain.startswith("unet."):
+                        result["unet.base_model.model."+plain[len("unet."):]]=target
+                        result["base_model.model."+plain[len("unet."):]]=target
         return result
     discover._illustrious_native_keys=True
     lora.model_lora_keys_unet=discover
@@ -344,13 +378,14 @@ def wrap_model(model, checkpoint, command):
         if predictor.child is not None:
             raise RuntimeError("Concurrent Illustrious Metal sampling is unsupported")
         with patched_command(command,patcher) as cmd:
-            controls=check_control_models(executor.class_obj.conds,isinstance(patcher.model.diffusion_model,NativeDiffusion),cmd)
-            predictor.command=cmd
-            try:
-                with reserve_control_lora_memory(controls,getattr(patcher.model,"native_control_shared_bytes",0)), predictor.session():
-                    return executor(*args,**kwargs)
-            finally:
-                predictor.command=command
+            controls=check_control_models(executor.class_obj.conds,isinstance(patcher.model.diffusion_model,NativeDiffusion))
+            with control_overlay_command(cmd,patcher.model,controls) as effective:
+                predictor.command=effective
+                try:
+                    with reserve_control_lora_memory(controls,getattr(patcher.model,"native_control_shared_bytes",0)), predictor.session():
+                        return executor(*args,**kwargs)
+                finally:
+                    predictor.command=command
     def diffusion(executor,x,timesteps=None,context=None,y=None,control=None,transformer_options=None,**kwargs):
         options = transformer_options or {}
         if options.get("patches") or options.get("patches_replace"):

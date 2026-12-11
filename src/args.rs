@@ -18,6 +18,7 @@ const VALUES: &[&str] = &[
     "--conditioning-negative",
     "--conditioning-size",
     "--context",
+    "--control-overlay",
     "--context-negative",
     "--deep-cache",
     "--ffn-budget",

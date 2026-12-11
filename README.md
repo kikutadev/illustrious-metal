@@ -16,7 +16,7 @@ Use the [ComfyUI custom nodes](comfyui_illustrious_metal/README.md) to run nativ
 
 Before rendering a real adapter, optionally check tensor compatibility with `target/release/illustrious-metal inspect-lora CHECKPOINT ADAPTER 0.5`. See the [gallery](gallery/README.md) for publication status. Technical comparisons are documented separately in the roadmap. The file-backed LoRA overlay reduced peak physical footprint from 8.60 to 3.16 GiB on a matched 1024×1280, 20-step render, with identical PNG and latent hashes. [Validation details](docs/ROADMAP.md#iterative-validation--2026-12-11).
 
-Standard SDXL ControlNet, T2I-Adapter, and ControlLoRA on an unmodified native base also work with the experimental checkpoint loader. See the [Canny workflow](comfyui_illustrious_metal/workflows/native-checkpoint-control.json) and [integration guide](comfyui_illustrious_metal/README.md#controlnet-and-t2i-adapter-experimental).
+Standard SDXL ControlNet, T2I-Adapter, and ControlLoRA with ordinary LoRAs also work with the experimental checkpoint loader. See the [Canny workflow](comfyui_illustrious_metal/workflows/native-checkpoint-control.json) and [integration guide](comfyui_illustrious_metal/README.md#controlnet-and-t2i-adapter-experimental).
 
 ## Build and generate
 

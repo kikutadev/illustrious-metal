@@ -69,15 +69,26 @@ class NativeModelTests(unittest.TestCase):
         self.assertTrue(np.array_equal(np.frombuffer(writes[4],dtype="<f2").astype(np.float32),half.permute(0,2,3,1).float().reshape(-1).numpy()))
         self.assertTrue(np.array_equal(np.frombuffer(writes[5],dtype="<f4"),fp32.permute(0,2,3,1).reshape(-1).numpy()))
 
-    def test_controllora_with_patched_base_rejected(self):
+    def test_controllora_with_patched_base_scoped(self):
         class ControlLora: pass
         control=types.SimpleNamespace(previous_controlnet=ControlLora())
+        model=types.SimpleNamespace()
         with patch.dict(sys.modules,{"comfy.controlnet":types.SimpleNamespace(ControlLora=ControlLora)}):
-            with self.assertRaisesRegex(ValueError,"patched native base"):
-                native.check_control_models({"positive":[{"control":control}]},True,["--lora-scale","0.5"])
-            native.check_control_models({"positive":[{"control":control}]},True,["--lora-scale","0"])
-            native.check_control_models({"positive":[{"control":control}]},False)
-            native.check_control_models({"positive":[{}]},True)
+            controls=native.check_control_models({"positive":[{"control":control}],"negative":[{"control":control}]},True)
+            self.assertEqual(controls,[control.previous_controlnet])
+            self.assertEqual(native.check_control_models({"positive":[{"control":control}]},False),[])
+            command=["binary","--lora-scale","0.5"]
+            with self.assertRaisesRegex(RuntimeError,"interrupt"):
+                with native.control_overlay_command(command,model,controls) as effective:
+                    self.assertEqual(effective[-2],"--control-overlay")
+                    path=Path(effective[-1])
+                    self.assertEqual(str(path),model.native_control_overlay)
+                    path.write_bytes(b"test")
+                    raise RuntimeError("interrupt")
+            self.assertFalse(path.exists())
+            self.assertFalse(hasattr(model,"native_control_overlay"))
+            with native.control_overlay_command(["binary","--lora-scale","0"],model,controls) as effective:
+                self.assertEqual(effective,["binary","--lora-scale","0"])
 
     def test_control_entries_pop_order_broadcast_and_validation(self):
         down=torch.ones((1,320,16,24))
@@ -164,6 +175,12 @@ class NativeModelTests(unittest.TestCase):
                 c.pre_run(model,lambda x:x)
                 self.assertEqual(set(c.result),{"input_blocks.0.0.weight","middle_block.0.bias"})
                 self.assertEqual(len(model.diffusion_model.state_dict()),0)
+                overlay=Path(tmp)/"overlay.safetensors"
+                save_file({"input_blocks.0.0.weight":torch.full((1,),2,dtype=torch.float16)},str(overlay))
+                model.native_control_overlay=str(overlay)
+                c.pre_run(model,lambda x:x)
+                self.assertEqual(c.result["input_blocks.0.0.weight"].item(),2)
+                self.assertEqual(c.result["middle_block.0.bias"].item(),0)
                 c.pre_run(ordinary,lambda x:x)
                 self.assertEqual(set(c.result),{"weight","bias"})
         self.assertIsNot(ControlLora.pre_run,original)

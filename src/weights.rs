@@ -150,6 +150,43 @@ impl<'a> WeightStore<'a> {
         self.lora_report = report;
         Ok(())
     }
+    /// Export only modified weights shared by SDXL ControlLoRA. The native
+    /// predictor and the external control model then use identical FP16 words.
+    pub(crate) fn export_control_overlay(&self, path: &str) -> Result<usize> {
+        let mut tensors = Vec::new();
+        if let Some(overlay) = &self.adapter_overlay {
+            for key in self.st.names() {
+                let Some(name) = key.strip_prefix("model.diffusion_model.") else {
+                    continue;
+                };
+                if ![
+                    "input_blocks.",
+                    "middle_block.",
+                    "time_embed.",
+                    "label_emb.",
+                ]
+                .iter()
+                .any(|p| name.starts_with(p))
+                {
+                    continue;
+                }
+                if let Some(data) = overlay.get(key) {
+                    let base = self.st.tensor(key)?;
+                    tensors.push((
+                        name,
+                        TensorView::new(Dtype::F16, base.shape().to_vec(), data)?,
+                    ));
+                }
+            }
+        }
+        let bytes = tensors.iter().map(|(_, t)| t.data().len()).sum();
+        ensure!(
+            !std::path::Path::new(path).exists(),
+            "control overlay output exists"
+        );
+        safetensors::tensor::serialize_to_file(tensors, None, std::path::Path::new(path))?;
+        Ok(bytes)
+    }
     pub(crate) fn cache(
         &self,
         key: &str,
