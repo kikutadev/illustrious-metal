@@ -47,6 +47,22 @@ fn read_f32(input: &mut impl Read, count: usize) -> Result<Vec<f32>> {
     );
     Ok(out)
 }
+// The bridge transmits native FP16 residuals without widening them on the
+// wire. Decode exactly to the same f32 values used by the Metal addition.
+fn read_f16(input: &mut impl Read, count: usize) -> Result<Vec<f32>> {
+    let mut raw = [0u8; 65536];
+    let mut out = Vec::with_capacity(count);
+    while out.len() < count {
+        let n = (count - out.len()).min(raw.len() / 2);
+        input.read_exact(&mut raw[..n * 2])?;
+        for b in raw[..n * 2].chunks_exact(2) {
+            let value = half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32();
+            ensure!(value.is_finite(), "nonfinite predictor control input");
+            out.push(value);
+        }
+    }
+    Ok(out)
+}
 // SDXL's nine down blocks have three spatial scales. The output residuals
 // are applied to the corresponding saved skip in reverse order.
 fn control_shape(req: &Request, index: usize) -> (usize, usize, usize) {
@@ -155,6 +171,8 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let mut contexts = ContextSlots::new(slots);
     let mut context_hits = 0u64;
     let mut context_misses = 0u64;
+    let mut control_wire_bytes = 0u64;
+    let mut control_f32_bytes = 0u64;
     loop {
         let mut line = Vec::new();
         if input.by_ref().take(4096).read_until(b'\n', &mut line)? == 0 {
@@ -163,8 +181,9 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         ensure!(line.last() == Some(&b'\n'), "invalid predictor header");
         let v: serde_json::Value = serde_json::from_slice(&line)?;
         ensure!(
-            v.as_object()
-                .is_some_and(|o| o.len() == 5 || (o.len() == 6 && o.contains_key("control"))),
+            v.as_object().is_some_and(|o| o.len() == 5
+                || (o.len() == 6 && o.contains_key("control"))
+                || (o.len() == 7 && o.contains_key("control") && o.contains_key("control_half"))),
             "predictor header fields"
         );
         let int = |k: &str| -> Result<usize> {
@@ -190,11 +209,24 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             0
         };
         ensure!(mask < (1 << 19), "invalid control residual mask");
+        let half_mask = if v.get("control_half").is_some() {
+            int("control_half")?
+        } else {
+            0
+        };
+        ensure!(half_mask & !mask == 0, "invalid control half mask");
         let mut control: ControlResiduals = std::array::from_fn(|_| None);
         for (i, entry) in control.iter_mut().enumerate() {
             if mask & (1 << i) != 0 {
                 let (h, w, c) = control_shape(&req, i);
-                let residual = read_f32(&mut input, h * w * c)?;
+                let residual = if half_mask & (1 << i) != 0 {
+                    read_f16(&mut input, h * w * c)?
+                } else {
+                    read_f32(&mut input, h * w * c)?
+                };
+                control_wire_bytes +=
+                    (h * w * c * if half_mask & (1 << i) != 0 { 2 } else { 4 }) as u64;
+                control_f32_bytes += (h * w * c * 4) as u64;
                 // Exact zero strength must follow the ordinary predictor path.
                 if residual.iter().any(|&v| v != 0.) {
                     *entry = Some(residual);
@@ -239,7 +271,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     }
     model.g.flush()?;
     eprintln!(
-        "predictor context hits={context_hits} misses={context_misses} adm_hits={} sampled_metal_peak_bytes={} resident_bytes={} weight_metrics={}",
+        "predictor context hits={context_hits} misses={context_misses} control_wire_bytes={control_wire_bytes} control_f32_bytes={control_f32_bytes} adm_hits={} sampled_metal_peak_bytes={} resident_bytes={} weight_metrics={}",
         model.state.external_adm_hits.get(), model.g.peak_bytes(), model.weights.cached_bytes(), model.weights.metrics()
     );
     Ok(())
@@ -261,6 +293,20 @@ mod tests {
         assert_eq!(c.select(1, &[1.]), (0, false));
         assert_eq!(c.select(1, &[2.]), (0, false));
         assert_eq!(c.select(1, &[1.]), (0, false));
+    }
+    #[test]
+    fn half_control_wire_is_exact() {
+        let words = [0u16, 0x8000, 1, 0x3c00, 0x7bff, 0xbc00];
+        let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let values = read_f16(&mut raw.as_slice(), words.len()).unwrap();
+        for (word, value) in words.into_iter().zip(values) {
+            assert_eq!(
+                half::f16::from_bits(word).to_f32().to_bits(),
+                value.to_bits()
+            );
+        }
+        assert!(read_f16(&mut &[0, 0x7c][..], 1).is_err());
+        assert!(read_f16(&mut &[0][..], 1).is_err());
     }
     #[test]
     fn protocol_validation() {

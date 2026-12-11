@@ -47,12 +47,35 @@ class NativeModelTests(unittest.TestCase):
             self.assertIsNone(predictor.child)
             self.assertEqual(child.poll(),0)
 
-    def test_controllora_without_base_weights_rejected(self):
+    def test_fp16_control_wire_exact_and_float_preserved(self):
+        import json
+        predictor=native.Predictor([])
+        predictor.child=object()
+        writes=[]
+        predictor._write=lambda data:writes.append(bytes(data))
+        predictor._read=lambda n:bytearray(n)
+        x=torch.zeros(1,4,8,8)
+        ctx=torch.zeros(1,77,2048)
+        adm=torch.zeros(1,2816)
+        half=torch.arange(320,dtype=torch.float16).reshape(1,320,1,1).expand(1,320,8,8)
+        fp32=torch.full((1,1280,2,2),0.1234567)
+        control={"input":[half],"middle":[fp32]}
+        predictor.evaluate(x,999,ctx,adm,control)
+        header=json.loads(writes[0])
+        self.assertEqual(header["control"],1|(1<<9))
+        self.assertEqual(header["control_half"],1)
+        self.assertEqual(len(writes[4]),1*8*8*320*2)
+        self.assertEqual(len(writes[5]),1*2*2*1280*4)
+        self.assertTrue(np.array_equal(np.frombuffer(writes[4],dtype="<f2").astype(np.float32),half.permute(0,2,3,1).float().reshape(-1).numpy()))
+        self.assertTrue(np.array_equal(np.frombuffer(writes[5],dtype="<f4"),fp32.permute(0,2,3,1).reshape(-1).numpy()))
+
+    def test_controllora_with_patched_base_rejected(self):
         class ControlLora: pass
         control=types.SimpleNamespace(previous_controlnet=ControlLora())
         with patch.dict(sys.modules,{"comfy.controlnet":types.SimpleNamespace(ControlLora=ControlLora)}):
-            with self.assertRaisesRegex(ValueError,"materialized base"):
-                native.check_control_models({"positive":[{"control":control}]},True)
+            with self.assertRaisesRegex(ValueError,"patched native base"):
+                native.check_control_models({"positive":[{"control":control}]},True,["--lora-scale","0.5"])
+            native.check_control_models({"positive":[{"control":control}]},True,["--lora-scale","0"])
             native.check_control_models({"positive":[{"control":control}]},False)
             native.check_control_models({"positive":[{}]},True)
 
@@ -101,6 +124,49 @@ class NativeModelTests(unittest.TestCase):
             comfy.lora.model_lora_keys_clip=lambda *a:{}
             with self.assertRaisesRegex(ValueError,"Unsupported CLIP"):
                 native.apply_clip_loras(original,[("bad",.5,.25)])
+
+    def test_control_lora_memory_reservation_is_scoped(self):
+        class Control:
+            def inference_memory_requirements(self,dtype):return 12
+        c=Control()
+        with self.assertRaisesRegex(RuntimeError,"interrupt"):
+            with native.reserve_control_lora_memory([c],123):
+                self.assertEqual(c.inference_memory_requirements(torch.float16),135)
+                raise RuntimeError("interrupt")
+        self.assertEqual(c.inference_memory_requirements(torch.float16),12)
+        self.assertNotIn("inference_memory_requirements",vars(c))
+
+    def test_control_lora_checkpoint_source_is_scoped_and_lazy(self):
+        from safetensors.torch import save_file
+        import tempfile
+        class ControlLora:
+            def pre_run(self,model,fn):
+                sd=model.diffusion_model.state_dict()
+                self.result={k:sd[k] for k in sd}
+        controlmod=types.SimpleNamespace(ControlLora=ControlLora)
+        original=ControlLora.pre_run
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"checkpoint.safetensors"
+            save_file({
+                "model.diffusion_model.input_blocks.0.0.weight":torch.ones(1,dtype=torch.float16),
+                "model.diffusion_model.middle_block.0.bias":torch.zeros(1,dtype=torch.float16),
+                "model.diffusion_model.output_blocks.0.0.weight":torch.ones(1),
+                "conditioner.test":torch.ones(1),
+            },str(path))
+            model=types.SimpleNamespace(diffusion_model=native.NativeDiffusion(),native_checkpoint=str(path),get_dtype=lambda:torch.float16)
+            ordinary=types.SimpleNamespace(diffusion_model=torch.nn.Linear(1,1))
+            with patch.dict(sys.modules,{"comfy.controlnet":controlmod}), patch.object(management,"get_torch_device",lambda:torch.device("cpu"),create=True):
+                native.install_control_lora_source()
+                hook=ControlLora.pre_run
+                native.install_control_lora_source()
+                self.assertIs(ControlLora.pre_run,hook)
+                c=ControlLora()
+                c.pre_run(model,lambda x:x)
+                self.assertEqual(set(c.result),{"input_blocks.0.0.weight","middle_block.0.bias"})
+                self.assertEqual(len(model.diffusion_model.state_dict()),0)
+                c.pre_run(ordinary,lambda x:x)
+                self.assertEqual(set(c.result),{"weight","bias"})
+        self.assertIsNot(ControlLora.pre_run,original)
 
     def test_native_key_discovery_is_scoped(self):
         stub=types.SimpleNamespace(model_lora_keys_unet=lambda model,key_map:dict(key_map,ordinary="ordinary.weight"))

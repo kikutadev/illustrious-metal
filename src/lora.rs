@@ -109,8 +109,30 @@ fn adapter_alias(stem: &str) -> String {
     ] {
         if let Some(rest) = stem.strip_prefix(prefix) {
             let rest = rest.strip_prefix("base_model.model.").unwrap_or(rest);
+            let rest = rest.replace(".processor.", ".");
+            let rest = if kohya == "lora_unet_" && rest.ends_with(".to_out") {
+                format!("{rest}.0")
+            } else {
+                rest
+            };
             return format!("{kohya}{}", rest.replace('.', "_"));
         }
+    }
+    if stem.starts_with("down_blocks.")
+        || stem.starts_with("up_blocks.")
+        || stem.starts_with("mid_block.")
+        || stem.starts_with("conv_in")
+        || stem.starts_with("conv_out")
+        || stem.starts_with("time_embedding.")
+        || stem.starts_with("add_embedding.")
+    {
+        let stem = stem.replace(".processor.", ".");
+        let stem = if stem.ends_with(".to_out") {
+            format!("{stem}.0")
+        } else {
+            stem
+        };
+        return format!("lora_unet_{}", stem.replace('.', "_"));
     }
     stem.to_string()
 }
@@ -151,9 +173,9 @@ fn dimensions(
     let o = b[0];
     let i: usize = b[1..].iter().product();
     ensure!(
-        d.len() == b.len()
-            && u.len() == b.len()
-            && d[1..] == b[1..]
+        (d.len() == b.len() || d.len() == 2)
+            && (u.len() == b.len() || u.len() == 2)
+            && (d[1..] == b[1..] || (d.len() == 2 && d[1] == i))
             && u[0] == o
             && u[1] == d[0]
             && u[2..].iter().all(|&v| v == 1),
@@ -227,6 +249,7 @@ fn adapter_jobs<'a, 'b>(
             }
         }
     }
+    let names: std::collections::HashSet<_> = ad.names().into_iter().collect();
     let mut jobs = Vec::new();
     let mut used = std::collections::HashSet::new();
     let mut destinations = std::collections::HashSet::new();
@@ -235,6 +258,13 @@ fn adapter_jobs<'a, 'b>(
             (".lora_down.weight", ".lora_up.weight"),
             (".lora_A.weight", ".lora_B.weight"),
             (".lora_A.default.weight", ".lora_B.default.weight"),
+            (".lora_A", ".lora_B"),
+            (".lora.down.weight", ".lora.up.weight"),
+            ("_lora.down.weight", "_lora.up.weight"),
+            (
+                ".lora_linear_layer.down.weight",
+                ".lora_linear_layer.up.weight",
+            ),
         ]
         .into_iter()
         .find_map(|(down, up)| k.strip_suffix(down).map(|n| (n, up))) else {
@@ -252,7 +282,7 @@ fn adapter_jobs<'a, 'b>(
         let un = format!("{n}{up_suffix}");
         let up = ad.tensor(&un)?;
         let an = format!("{n}.alpha");
-        let alpha = if ad.names().contains(&an.as_str()) {
+        let alpha = if names.contains(an.as_str()) {
             used.insert(an.clone());
             Some(scale(ad.tensor(&an)?)?)
         } else {
@@ -287,10 +317,10 @@ fn adapter_jobs<'a, 'b>(
         jobs.push((target.to_string(), w, dn, up, o, i, r, s));
     }
     ensure!(
-        !jobs.is_empty() && used.len() == ad.names().len(),
+        !jobs.is_empty() && used.len() == names.len(),
         "unsupported or orphan adapter tensors: {} of {}",
-        ad.names().len() - used.len(),
-        ad.names().len()
+        names.len().saturating_sub(used.len()),
+        names.len()
     );
     jobs.sort_by_key(|j| j.1.data().as_ptr() as usize);
     Ok(jobs)
@@ -854,6 +884,56 @@ mod tests {
         assert_eq!(scale(TensorView::new(Dtype::I64, vec![], &raw)?)?, 4.0);
         let raw = 2i32.to_le_bytes();
         assert_eq!(scale(TensorView::new(Dtype::I32, vec![1], &raw)?)?, 2.0);
+        Ok(())
+    }
+    #[test]
+    fn flattened_convolutions_and_legacy_keys() -> Result<()> {
+        use safetensors::tensor::serialize;
+        let key = "model.diffusion_model.input_blocks.0.0.weight";
+        let w = [0u8; 2 * 3 * 3 * 3 * 2];
+        let base = serialize(
+            [(key, TensorView::new(Dtype::F16, vec![2, 3, 3, 3], &w)?)],
+            None,
+        )?;
+        let dn = [0u8; 2 * 27 * 2];
+        let up = [0u8; 2 * 2 * 2];
+        let base = SafeTensors::deserialize(&base)?;
+        for (down_suffix, up_suffix) in [
+            (".lora.down.weight", ".lora.up.weight"),
+            ("_lora.down.weight", "_lora.up.weight"),
+            (".lora_A", ".lora_B"),
+            (
+                ".lora_linear_layer.down.weight",
+                ".lora_linear_layer.up.weight",
+            ),
+        ] {
+            let ad = serialize(
+                [
+                    (
+                        format!("unet.conv_in{down_suffix}"),
+                        TensorView::new(Dtype::F16, vec![2, 27], &dn)?,
+                    ),
+                    (
+                        format!("unet.conv_in{up_suffix}"),
+                        TensorView::new(Dtype::F16, vec![2, 2], &up)?,
+                    ),
+                ],
+                None,
+            )?;
+            let ad = SafeTensors::deserialize(&ad)?;
+            let jobs = adapter_jobs(&base, &ad, (0.5, 0.0))?;
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(
+                (jobs[0].4, jobs[0].5, jobs[0].6, jobs[0].7),
+                (2, 27, 2, 0.5)
+            );
+        }
+        assert_eq!(
+            adapter_alias(
+                "unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.processor.to_out"
+            ),
+            "lora_unet_down_blocks_1_attentions_0_transformer_blocks_0_attn1_to_out_0"
+        );
         Ok(())
     }
     #[test]

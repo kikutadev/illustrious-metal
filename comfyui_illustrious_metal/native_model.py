@@ -16,19 +16,82 @@ import torch
 import comfy.model_management as model_management
 
 
-def check_control_models(conds, native_only):
-    # ControlLoRA constructs a ControlNet by copying actual base U-Net weights.
-    # The zero-parameter native checkpoint cannot supply those weights.
+def check_control_models(conds, native_only, command=()):
     if not native_only:
-        return
+        return []
     from comfy.controlnet import ControlLora
+    patched=any(arg=="--lora-scale" and float(command[i+1])!=0
+                for i,arg in enumerate(command))
+    found={}
     for group in conds.values():
         for entry in group:
             control=entry.get("control")
             while control is not None:
                 if isinstance(control,ControlLora):
-                    raise ValueError("ControlLoRA requires a materialized base U-Net; use a full SDXL ControlNet or T2I adapter")
+                    if patched:
+                        raise ValueError("ControlLoRA with a patched native base U-Net is unsupported; use model strength zero or a full ControlNet")
+                    found[id(control)]=control
                 control=getattr(control,"previous_controlnet",None)
+    return list(found.values())
+
+
+@contextlib.contextmanager
+def reserve_control_lora_memory(controls,shared_bytes):
+    """Account for copied base weights in Comfy's sampling memory estimate."""
+    originals=[]
+    try:
+        for control in controls:
+            old=control.inference_memory_requirements
+            existed="inference_memory_requirements" in vars(control)
+            previous=vars(control).get("inference_memory_requirements")
+            originals.append((control,existed,previous))
+            control.inference_memory_requirements=lambda dtype, old=old:old(dtype)+shared_bytes
+        yield
+    finally:
+        for control,existed,previous in reversed(originals):
+            if existed:
+                control.inference_memory_requirements=previous
+            else:
+                del control.inference_memory_requirements
+
+
+def install_control_lora_source():
+    """Let upstream ControlLoRA copy only its shared checkpoint tensors.
+
+    The ordinary native MODEL stays weightless. The control network itself
+    owns its MPS parameters; only its down/middle path is materialized.
+    """
+    from comfy.controlnet import ControlLora
+    from safetensors import safe_open
+    original=ControlLora.pre_run
+    if getattr(original,"_illustrious_native_source",False):
+        return
+
+    @functools.wraps(original)
+    def pre_run(control,model,percent_to_timestep_function):
+        if not isinstance(model.diffusion_model,NativeDiffusion):
+            return original(control,model,percent_to_timestep_function)
+        prefix="model.diffusion_model."
+        device=model_management.get_torch_device()
+        with safe_open(model.native_checkpoint,framework="pt",device="cpu") as f:
+            class SharedWeights:
+                def __iter__(self):
+                    return (k[len(prefix):] for k in f.keys()
+                            if k.startswith(prefix) and k[len(prefix):].startswith(
+                                ("input_blocks.","middle_block.","time_embed.","label_emb.")))
+                def __getitem__(self,key):
+                    return f.get_tensor(prefix+key).to(device=device,dtype=model.get_dtype())
+                def state_dict(self):
+                    return self
+
+            class ControlSource:
+                diffusion_model=SharedWeights()
+                def __getattr__(self,key):
+                    return getattr(model,key)
+
+            return original(control,ControlSource(),percent_to_timestep_function)
+    pre_run._illustrious_native_source=True
+    ControlLora.pre_run=pre_run
 
 
 def control_entries(control, batch, height, width):
@@ -124,10 +187,16 @@ class Predictor:
             if select.select([],[fd],[],0.25)[1]:
                 view = view[os.write(fd,view[:65536]):]
 
-    def _write_tensor(self, tensor):
+    def _write_tensor(self, tensor, half=False):
         # Keep the contiguous CPU array alive during the pipe write. Avoid
         # copying every large ControlNet residual again via ndarray.tobytes().
-        array=tensor.detach().cpu().float().contiguous().numpy().astype("<f4",copy=False)
+        cpu=tensor.detach().cpu()
+        if half:
+            if cpu.dtype!=torch.float16:
+                raise ValueError("Half control wire requires FP16 input")
+        else:
+            cpu=cpu.float()
+        array=cpu.contiguous().numpy().astype("<f2" if half else "<f4",copy=False)
         self._write(memoryview(array).cast("B"))
 
     def evaluate(self, x, t, context, adm, control=None):
@@ -138,14 +207,18 @@ class Predictor:
         header = dict(batch=b,width=w,height=h,tokens=context.shape[1],timestep=float(t))
         entries=control_entries(control,b,h,w)
         mask=sum(1<<i for i,value in enumerate(entries) if value is not None)
+        half_mask=sum(1<<i for i,value in enumerate(entries)
+                      if value is not None and value.dtype==torch.float16)
         if mask:
             header["control"]=mask
+        if half_mask:
+            header["control_half"]=half_mask
         self._write(json.dumps(header).encode()+b"\n")
         for a in (x.permute(0,2,3,1),context,adm):
             self._write_tensor(a)
-        for value in entries:
+        for i,value in enumerate(entries):
             if value is not None:
-                self._write_tensor(value.permute(0,2,3,1))
+                self._write_tensor(value.permute(0,2,3,1),bool(half_mask & (1<<i)))
         data = self._read(b*h*w*4*4)
         if len(data) != b*h*w*4*4:
             raise EOFError("Incomplete native epsilon response")
@@ -163,9 +236,15 @@ def _check_model(patcher, checkpoint, wrapped=False):
     source = getattr(patcher.model,"native_checkpoint",None) or (init[1][0] if init and init[1] else None)
     if source is None or Path(source).resolve() != Path(checkpoint).resolve():
         raise ValueError("Native checkpoint must be the same standard CheckpointLoaderSimple file")
-    for key in ("patches","object_patches","hook_patches","weight_wrapper_patches"):
+    for key in ("patches","hook_patches","weight_wrapper_patches"):
         if getattr(patcher,key,None):
             raise ValueError(f"Unsupported MODEL modifications: {key}. Apply U-Net LoRA through native LoRA nodes.")
+    object_patches=getattr(patcher,"object_patches",{})
+    if object_patches:
+        from comfy.model_sampling import ModelSamplingDiscrete
+        if set(object_patches)!={"model_sampling"} or not isinstance(
+                object_patches["model_sampling"],ModelSamplingDiscrete):
+            raise ValueError("Unsupported MODEL object patch; only discrete model_sampling is supported")
     if patcher.model_options.get("model_function_wrapper"):
         raise ValueError("Existing MODEL function wrapper is unsupported")
     options = patcher.model_options.get("transformer_options",{})
@@ -219,8 +298,9 @@ def collect_native_lora(patches, shapes, strength, strength_model):
         if any(v is not None for v in (mid,dora,reshape)):
             raise ValueError("Native MODEL supports ordinary LoRA only, not mid/DoRA/reshape")
         base=shapes[name]
-        if (len(base) not in (2,4) or up.ndim!=len(base) or down.ndim!=len(base)
-                or tuple(down.shape[1:])!=base[1:] or up.shape[0]!=base[0]
+        if (len(base) not in (2,4) or up.ndim not in (2,len(base)) or down.ndim not in (2,len(base))
+                or (tuple(down.shape[1:])!=base[1:] and not (down.ndim==2 and down.shape[1]==math.prod(base[1:])))
+                or up.shape[0]!=base[0]
                 or down.shape[0]<=0 or up.shape[1]!=down.shape[0]
                 or any(v!=1 for v in up.shape[2:])):
             raise ValueError(f"Unsupported native LoRA shape for {name}")
@@ -261,13 +341,13 @@ def wrap_model(model, checkpoint, command):
     def outer(executor,*args,**kwargs):
         patcher=executor.class_obj.model_patcher
         _check_model(patcher,checkpoint,wrapped=True)
-        check_control_models(executor.class_obj.conds,isinstance(patcher.model.diffusion_model,NativeDiffusion))
         if predictor.child is not None:
             raise RuntimeError("Concurrent Illustrious Metal sampling is unsupported")
         with patched_command(command,patcher) as cmd:
+            controls=check_control_models(executor.class_obj.conds,isinstance(patcher.model.diffusion_model,NativeDiffusion),cmd)
             predictor.command=cmd
             try:
-                with predictor.session():
+                with reserve_control_lora_memory(controls,getattr(patcher.model,"native_control_shared_bytes",0)), predictor.session():
                     return executor(*args,**kwargs)
             finally:
                 predictor.command=command
@@ -330,23 +410,42 @@ def apply_clip_loras(clip, loras):
             continue
         tensors = utils.load_torch_file(str(path), safe_load=True)
         text = {}
+        suffixes=(
+            (".lora_A.default.weight",".lora_down.weight"),
+            (".lora_B.default.weight",".lora_up.weight"),
+            (".lora_A.weight",".lora_down.weight"),
+            (".lora_B.weight",".lora_up.weight"),
+            (".lora_A",".lora_down.weight"),
+            (".lora_B",".lora_up.weight"),
+            (".lora.down.weight",".lora_down.weight"),
+            (".lora.up.weight",".lora_up.weight"),
+            ("_lora.down.weight",".lora_down.weight"),
+            ("_lora.up.weight",".lora_up.weight"),
+            (".lora_linear_layer.down.weight",".lora_down.weight"),
+            (".lora_linear_layer.up.weight",".lora_up.weight"),
+            (".lora_down.weight",".lora_down.weight"),
+            (".lora_up.weight",".lora_up.weight"),
+            (".alpha",".alpha"),
+        )
         for key, value in tensors.items():
             normalized = key.removeprefix("base_model.model.")
-            if normalized.startswith(("text_encoder.", "text_encoder_2.")):
-                prefix, _, rest = normalized.partition(".")
-                rest = rest.removeprefix("base_model.model.")
-                for suffix in (".lora_A.default.weight", ".lora_B.default.weight", ".lora_A.weight", ".lora_B.weight", ".alpha"):
-                    if rest.endswith(suffix):
-                        stem = rest[:-len(suffix)].replace(".", "_")
-                        suffix = suffix.replace(".default", "")
-                        normalized = ("lora_te1_" if prefix == "text_encoder" else "lora_te2_") + stem + suffix
-                        break
-                else:
-                    raise ValueError("Unsupported dotted CLIP LoRA tensor")
-            if normalized.startswith(("lora_te1_", "lora_te2_")):
-                if normalized in text:
-                    raise ValueError("Duplicate CLIP LoRA tensor")
-                text[normalized] = value
+            dotted=normalized.startswith(("text_encoder.", "text_encoder_2."))
+            if not dotted and not normalized.startswith(("lora_te1_","lora_te2_")):
+                continue
+            for suffix, canonical in suffixes:
+                if normalized.endswith(suffix):
+                    stem=normalized[:-len(suffix)]
+                    if dotted:
+                        prefix, _, rest=stem.partition(".")
+                        rest=rest.removeprefix("base_model.model.")
+                        stem=("lora_te1_" if prefix=="text_encoder" else "lora_te2_")+rest.replace(".","_")
+                    normalized=stem+canonical
+                    break
+            else:
+                raise ValueError("Unsupported CLIP LoRA tensor")
+            if normalized in text:
+                raise ValueError("Duplicate CLIP LoRA tensor")
+            text[normalized]=value
         if not text:
             continue
         stems = {k.split(".", 1)[0] for k in text}
@@ -394,7 +493,10 @@ def load_native_checkpoint(checkpoint, command, embedding_directory, loras=None)
     model.native_checkpoint=str(Path(checkpoint).resolve())
     model.native_weight_shapes={k[len("model."):]:tuple(v.shape) for k,v in weights.items()
                                 if k.startswith(prefix) and k.endswith(".weight")}
+    model.native_control_shared_bytes=sum(v.numel()*v.element_size() for k,v in weights.items()
+        if k.startswith(prefix) and k[len(prefix):].startswith(("input_blocks.","middle_block.","time_embed.","label_emb.")))
     install_native_lora_keys()
+    install_control_lora_source()
     class NativePatcher(model_patcher.ModelPatcher):
         def clone_has_same_weights(self, clone, *args, **kwargs):
             if (self.get_attachment("illustrious_native_loras") or

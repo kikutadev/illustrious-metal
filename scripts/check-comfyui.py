@@ -33,10 +33,12 @@ def main():
     parser.add_argument("--standard-lora", action="store_true", help="Compare standard LoRA Loader chain with native LoRA nodes")
     parser.add_argument("--standard-edit", action="store_true", help="Run standard image-to-image and latent mask graph after native KSampler")
     parser.add_argument("--advanced-workflows", action="store_true", help="Qualify standard advanced/custom sampling, MODEL-only LoRA, batch and tiled VAE")
+    parser.add_argument("--sampling-patches", action="store_true", help="Qualify standard discrete sampling model patches")
     parser.add_argument("--regional", action="store_true", help="Test ordinary ConditioningSetArea and ConditioningCombine with a small region")
     parser.add_argument("--control", type=Path, action="append", default=[], help="Test a full SDXL ControlNet or T2I adapter")
     parser.add_argument("--control-image", type=Path, help="Reference image for standard Canny preprocessing")
     parser.add_argument("--control-compare", action="store_true", help="Compare combined, scheduled control against stock MPS")
+    parser.add_argument("--control-stock", action="store_true", help="Compare each single active control against stock MPS")
     parser.add_argument("--seed", type=int, default=391803)
     parser.add_argument("--cfg", type=float, default=5)
     parser.add_argument("--mps", action="store_true", help="Also render an ordinary ComfyUI KSampler graph (seed matched, not noise matched)")
@@ -51,8 +53,10 @@ def main():
     parser.add_argument("--refine-width", type=int, default=640)
     parser.add_argument("--refine-height", type=int, default=640)
     args = parser.parse_args()
-    if (args.standard_lora or args.standard_edit or args.advanced_workflows or args.regional or args.control) and not args.native_checkpoint:
+    if (args.standard_lora or args.standard_edit or args.advanced_workflows or args.regional or args.control or args.sampling_patches) and not args.native_checkpoint:
         parser.error("standard LoRA/edit requires --native-checkpoint")
+    if args.control_stock and (not args.control or args.control_compare):
+        parser.error("--control-stock requires single-control tests")
     if args.control_compare and len(args.control)!=2:
         parser.error("--control-compare requires exactly two control models")
     if args.control and not args.control_image:
@@ -249,7 +253,7 @@ def main():
                 if args.control:
                     import copy
                     from PIL import Image, ImageChops
-                    def controlled(path,strength,name):
+                    def controlled(path,strength,name,stock=False):
                         g=copy.deepcopy(graph)
                         g.update({
                             "190":{"class_type":"LoadImage","inputs":{"image":"control-reference.png"}},
@@ -259,6 +263,16 @@ def main():
                         })
                         g["106"]["inputs"].update(positive=["193",0],negative=["193",1])
                         g["2"]["inputs"]["filename_prefix"]=name
+                        if stock:
+                            g["100"]={"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":checkpoint.name}}
+                            model,clip=["100",0],["100",1]
+                            for j,path in enumerate(adapters):
+                                i=str(210+j)
+                                g[i]={"class_type":"LoraLoader","inputs":{"model":model,"clip":clip,"lora_name":path.name,"strength_model":args.strength_model,"strength_clip":args.strength_clip}}
+                                model,clip=[i,0],[i,1]
+                            g["103"]["inputs"]["clip"]=clip
+                            g["104"]["inputs"]["clip"]=clip
+                            g["106"]["inputs"]["model"]=model
                         return submit(g,name)
                     if args.control_compare:
                         # Full ControlNet and T2I inject different block lists.
@@ -301,6 +315,49 @@ def main():
                         with Image.open(native) as a,Image.open(active) as b:
                             assert ImageChops.difference(a.convert("RGB"),b.convert("RGB")).getbbox() is not None
                         print(f"{path.name}: zero matches baseline; active changes output",flush=True)
+                        if args.control_stock:
+                            import numpy as np
+                            stock=controlled(path,0.8,f"control-{i}-stock",stock=True)
+                            a=np.asarray(Image.open(active).convert("RGB"),dtype=np.float64)
+                            b=np.asarray(Image.open(stock).convert("RGB"),dtype=np.float64)
+                            mse=np.mean((a-b)**2)
+                            result={"mae":float(np.mean(np.abs(a-b))),"psnr":float(10*np.log10(255**2/mse)) if mse else None}
+                            (output/f"control-{i}-comparison.json").write_text(json.dumps(result,indent=2)+"\n")
+                            print(path.name,"native vs stock",result,flush=True)
+                if args.sampling_patches:
+                    import copy
+                    from PIL import Image,ImageChops
+                    def sampling_graph(sampling,zsnr,stock=False):
+                        g=copy.deepcopy(graph)
+                        if stock:
+                            g["100"]={"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":checkpoint.name}}
+                            model,clip=["100",0],["100",1]
+                            for j,path in enumerate(adapters):
+                                i=str(210+j)
+                                g[i]={"class_type":"LoraLoader","inputs":{"model":model,"clip":clip,"lora_name":path.name,"strength_model":args.strength_model,"strength_clip":args.strength_clip}}
+                                model,clip=[i,0],[i,1]
+                            g["103"]["inputs"]["clip"]=clip
+                            g["104"]["inputs"]["clip"]=clip
+                        else:
+                            model=g["106"]["inputs"]["model"]
+                        g["196"]={"class_type":"ModelSamplingDiscrete","inputs":{"model":model,"sampling":sampling,"zsnr":zsnr}}
+                        g["106"]["inputs"]["model"]=["196",0]
+                        name=f"sampling-{sampling}-zsnr-{int(zsnr)}-"+("stock" if stock else "native")
+                        g["2"]["inputs"]["filename_prefix"]=name
+                        return submit(g,name)
+                    eps=sampling_graph("eps",False)
+                    with Image.open(native) as a, Image.open(eps) as b:
+                        assert ImageChops.difference(a.convert("RGB"),b.convert("RGB")).getbbox() is None
+                    print("Default EPS sampling patch is pixel exact",flush=True)
+                    v=sampling_graph("v_prediction",True)
+                    stock=sampling_graph("v_prediction",True,stock=True)
+                    import numpy as np
+                    a=np.asarray(Image.open(v).convert("RGB"),dtype=np.float64)
+                    b=np.asarray(Image.open(stock).convert("RGB"),dtype=np.float64)
+                    mse=np.mean((a-b)**2)
+                    result={"mae":float(np.mean(np.abs(a-b))),"psnr":float(10*np.log10(255**2/mse)) if mse else None}
+                    (output/"sampling-comparison.json").write_text(json.dumps(result,indent=2)+"\n")
+                    print("v_prediction/zsnr override: functional parity probe on EPS checkpoint",result,flush=True)
                 if args.regional:
                     import copy
                     from PIL import Image, ImageChops
