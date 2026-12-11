@@ -11,6 +11,10 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - Publish original artwork only after the owner has explicitly marked that exact image Like in Stock. AI scores, technical success and absence of a rejection are not approval. Keep all other candidates local. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
+## Current pass: weight-major adapter folding
+
+Group validated jobs by checkpoint tensor, keep one GPU weight buffer across ordered adapters (including CLIP-G QKV slices), preserve FP16 rounding and finite checks per adapter, and write the final overlay once. Compare previous and new real multi-adapter predictor output and startup latency. Keep streaming memory bounded to one full target plus factors. Consolidate direct file reads and examine actual load statistics before altering kernel defaults.
+
 ## Current pass: exact context wire reuse
 
 Port Anima's validated context references to SDXL's existing stable LRU slots (one or two). Move incoming context into its owning slot without an additional full copy, preserve ADM and ControlNet frame ordering and bitwise comparison. Test eviction, batches, geometry and changed ADM on the real predictor, and standard ComfyUI graphs. Completed real predictor regression: seven exact responses including geometry, batch, changed ADM, eviction and FP16 control residuals; 3,153,920 bytes omitted. 59 Rust and 26 Python tests pass. Six actual ComfyUI 384×512 four-step graphs with FaceLightUp and Canny ControlLoRA rank128 passed. Zero control matches baseline; active control changes RGB; standard and dedicated LoRA chains match exactly at both strengths.
