@@ -11,9 +11,9 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - Publish original artwork only after the owner has explicitly marked that exact image Like in Stock. AI scores, technical success and absence of a rejection are not approval. Keep all other candidates local. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
-## Current pass: sampler interoperability, conditioning reuse and quality
+## Current pass: production conditioning and adapter interoperability
 
-Qualify standard advanced/custom samplers, independent MODEL-only LoRA branches, batched and tiled-decode workflows, and alternate official SDXL checkpoint loading. Reduce repeated native conditioning work with exact comparisons and measure full workflow costs. Use current Stock feedback and prompt-data to choose original compositions, test additional popular adapters, and retain only owner-liked artwork in the public gallery. Distinguish actual renders, structural checks and untested hypotheses.
+Implement external ControlNet residual injection at the SDXL block boundaries without loading a PyTorch U-Net; validate zero control against native baseline and real ControlNet against ComfyUI. Investigate alternate LoRA formats, actual full-step artwork and regional conditioning, and exact host/GPU data movement reductions. Use Stock feedback and existing prompt design records, keep all new images private unless their exact originals are owner-liked. Distinguish numerical parity, workflow success and artwork quality.
 
 ## Advanced samplers, small regions and exact conditioning reuse — 2026-12-11
 
