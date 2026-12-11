@@ -2,6 +2,7 @@
 use crate::gpu::Gpu;
 use crate::util::size;
 use anyhow::{bail, ensure, Result};
+use metal::Buffer;
 use safetensors::tensor::TensorView;
 use safetensors::Dtype;
 
@@ -42,6 +43,38 @@ pub(super) fn fold_weight<T>(
         return consume(base);
     }
     let wb = g.data(base);
+    fold_buffer(g, &wb, 0, dn, up, o, i, r, s)?;
+    let raw = unsafe { std::slice::from_raw_parts(wb.contents().cast::<u8>(), base.len()) };
+    consume(raw)
+}
+
+/// Fold in place into a shared full-tensor allocation. Each dispatch rounds
+/// back to FP16 and completes before the next adapter observes its result.
+pub(super) fn fold_buffer(
+    g: &Gpu,
+    wb: &Buffer,
+    offset: usize,
+    dn: &TensorView,
+    up: &TensorView,
+    o: usize,
+    i: usize,
+    r: usize,
+    s: f32,
+) -> Result<()> {
+    if s == 0. {
+        return Ok(());
+    }
+    let len = o
+        .checked_mul(i)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| anyhow::anyhow!("weight span overflow"))?;
+    ensure!(
+        offset % 2 == 0
+            && offset
+                .checked_add(len)
+                .is_some_and(|end| end <= wb.length() as usize),
+        "invalid fold buffer span"
+    );
     let half = dn.dtype() == Dtype::F16 && up.dtype() == Dtype::F16;
     let (db, ub) = if half {
         (g.data(dn.data()), g.data(up.data()))
@@ -55,7 +88,7 @@ pub(super) fn fold_weight<T>(
     let rank_one = half && r == 1;
     let tile = if half { 64 } else { 16 };
     g.run(|c| {
-        g.encode(
+        g.encode_offsets(
             c,
             if rank_one {
                 "lora_merge_rank1"
@@ -64,7 +97,8 @@ pub(super) fn fold_weight<T>(
             } else {
                 "lora_merge_float"
             },
-            &[&ub, &db, &wb],
+            &[&ub, &db, wb],
+            &[0, 0, offset],
             &p,
             if rank_one {
                 size(i.div_ceil(256), o)
@@ -76,13 +110,11 @@ pub(super) fn fold_weight<T>(
         )
     })?;
     g.flush()?;
-    let raw = unsafe { std::slice::from_raw_parts(wb.contents().cast::<u8>(), base.len()) };
+    let raw = unsafe { std::slice::from_raw_parts(wb.contents().cast::<u8>().add(offset), len) };
     ensure!(
         raw.chunks_exact(2)
             .all(|b| u16::from_le_bytes([b[0], b[1]]) & 0x7c00 != 0x7c00),
         "nonfinite merged weight"
     );
-    // Shared Metal storage is coherent after flush. Write or inspect it
-    // directly while the buffer is alive, without a full weight-sized copy.
-    consume(raw)
+    Ok(())
 }

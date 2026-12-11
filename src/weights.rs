@@ -145,7 +145,8 @@ impl<'a> WeightStore<'a> {
         })
     }
     pub(crate) fn apply_loras(&mut self, specs: &[(String, f32, f32)]) -> Result<()> {
-        let (overlay, report) = crate::lora::fold_adapters(&self.g, &self.st, specs)?;
+        let (overlay, report) =
+            crate::lora::fold_adapters(&self.g, &self.st, specs, |raw| self.weight_data(raw))?;
         self.adapter_overlay = Some(overlay);
         self.lora_report = report;
         Ok(())
@@ -228,67 +229,38 @@ impl<'a> WeightStore<'a> {
     // storage. No second user-space copy and no alignment constraint on file offset.
     // Small tensors retain the mmap copy path to avoid per-tensor syscall overhead.
     pub(crate) fn weight_data(&self, src: &[u8]) -> Result<Buffer> {
-        use std::os::unix::fs::FileExt;
-        if self.options.direct && src.len() >= 1024 * 1024 {
-            if let Some((file, offset)) = self.adapter_overlay.as_ref().and_then(|a| a.source(src))
-            {
-                let start = Instant::now();
-                let b = self.g.alloc(src.len());
-                let dst =
-                    unsafe { std::slice::from_raw_parts_mut(b.contents().cast::<u8>(), src.len()) };
-                if let Some(reader) = &self.weight_reader {
-                    reader.read(file, dst, offset)?;
-                } else {
-                    file.read_exact_at(dst, offset)?;
-                }
-                self.direct_read_bytes
-                    .set(self.direct_read_bytes.get() + src.len() as u64);
-                self.direct_read_calls.set(self.direct_read_calls.get() + 1);
-                self.direct_read_seconds
-                    .set(self.direct_read_seconds.get() + start.elapsed().as_secs_f64());
-                return Ok(b);
-            }
-        }
-        if let Some((file, mapping)) = self.weight_file {
-            // Overlay buffers are owned separately, never read their old checkpoint bytes.
-            let offset = (src.as_ptr() as usize).checked_sub(mapping.as_ptr() as usize);
-            if src.len() >= 1024 * 1024
-                && offset
-                    .and_then(|o| o.checked_add(src.len()))
-                    .is_some_and(|end| end <= mapping.len())
-            {
-                let offset = (src.as_ptr() as usize)
-                    .checked_sub(mapping.as_ptr() as usize)
-                    .context("weight must belong to checkpoint mapping")?;
-                ensure!(
-                    offset
-                        .checked_add(src.len())
-                        .is_some_and(|n| n <= mapping.len()),
-                    "weight outside checkpoint"
-                );
+        if let Some((file, offset)) = self.file_source(src) {
+            // The checkpoint is the only learned prefetch source. A modified
+            // overlay must never be mistaken for its original tensor range.
+            let overlay = self
+                .adapter_overlay
+                .as_ref()
+                .and_then(|a| a.source(src))
+                .is_some();
+            if !overlay {
                 if let Some(ref prefetch) = self.weight_prefetch {
-                    if let Some(b) = prefetch.borrow_mut().get(offset as u64, src.len())? {
+                    if let Some(b) = prefetch.borrow_mut().get(offset, src.len())? {
                         self.g.sample();
                         return Ok(b);
                     }
                 }
-                let start = Instant::now();
-                let b = self.g.alloc(src.len());
-                // The newly allocated, shared buffer is not yet submitted to any command.
-                let dst =
-                    unsafe { std::slice::from_raw_parts_mut(b.contents().cast::<u8>(), src.len()) };
-                if let Some(reader) = &self.weight_reader {
-                    reader.read(file, dst, offset as u64)?;
-                } else {
-                    file.read_exact_at(dst, offset as u64)?;
-                }
-                self.direct_read_bytes
-                    .set(self.direct_read_bytes.get() + src.len() as u64);
-                self.direct_read_calls.set(self.direct_read_calls.get() + 1);
-                self.direct_read_seconds
-                    .set(self.direct_read_seconds.get() + start.elapsed().as_secs_f64());
-                return Ok(b);
             }
+            let start = Instant::now();
+            let b = self.g.alloc(src.len());
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(b.contents().cast::<u8>(), src.len()) };
+            if let Some(reader) = &self.weight_reader {
+                reader.read(file, dst, offset)?;
+            } else {
+                use std::os::unix::fs::FileExt;
+                file.read_exact_at(dst, offset)?;
+            }
+            self.direct_read_bytes
+                .set(self.direct_read_bytes.get() + src.len() as u64);
+            self.direct_read_calls.set(self.direct_read_calls.get() + 1);
+            self.direct_read_seconds
+                .set(self.direct_read_seconds.get() + start.elapsed().as_secs_f64());
+            return Ok(b);
         }
         let start = Instant::now();
         let b = self.g.data(src);
@@ -297,6 +269,17 @@ impl<'a> WeightStore<'a> {
         self.weight_copy_bytes
             .set(self.weight_copy_bytes.get() + src.len() as u64);
         Ok(b)
+    }
+    fn file_source(&self, src: &[u8]) -> Option<(&fs::File, u64)> {
+        let (file, mapping) = self.weight_file?;
+        if src.len() < 1024 * 1024 {
+            return None;
+        }
+        if let Some(source) = self.adapter_overlay.as_ref().and_then(|a| a.source(src)) {
+            return Some(source);
+        }
+        let offset = (src.as_ptr() as usize).checked_sub(mapping.as_ptr() as usize)?;
+        (offset.checked_add(src.len())? <= mapping.len()).then_some((file, offset as u64))
     }
     pub(crate) fn fp16(&self, name: &str) -> Result<TensorView<'_>> {
         let t = self.st.tensor(name).with_context(|| name.to_owned())?;

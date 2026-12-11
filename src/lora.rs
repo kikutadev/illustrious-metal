@@ -17,7 +17,7 @@ use std::time::Instant;
 
 mod fold;
 mod plan;
-use fold::fold_weight;
+use fold::{fold_buffer, fold_weight};
 #[cfg(test)]
 use plan::{adapter_alias, alias, scale};
 use plan::{adapter_jobs, adapter_jobs_with_aliases, checkpoint_aliases, MergeJob};
@@ -58,6 +58,7 @@ pub(crate) fn fold_adapters(
     g: &Gpu,
     st: &SafeTensors<'_>,
     specs: &[(String, f32, f32)],
+    load: impl Fn(&[u8]) -> Result<metal::Buffer>,
 ) -> Result<(AdapterOverlay, serde_json::Value)> {
     let mut overlay = AdapterOverlay {
         file: None,
@@ -68,85 +69,74 @@ pub(crate) fn fold_adapters(
         return Ok((overlay, json!([])));
     }
     let aliases = checkpoint_aliases(st)?;
-    let mut end = 0usize;
+    // Keep immutable adapter maps alive while plans borrow their slices.
+    let maps = specs
+        .iter()
+        .map(|(path, _, _)| -> Result<Mmap> { Ok(unsafe { Mmap::map(&fs::File::open(path)?)? }) })
+        .collect::<Result<Vec<_>>>()?;
+    let mut grouped: std::collections::BTreeMap<usize, Vec<(usize, MergeJob<'_, '_>)>> =
+        Default::default();
     let mut reports = Vec::new();
-    for (path, strength, clip_strength) in specs {
-        let map = unsafe { Mmap::map(&fs::File::open(path)?)? };
-        let ad = SafeTensors::deserialize(&map)?;
+    for (index, ((path, strength, clip_strength), map)) in specs.iter().zip(&maps).enumerate() {
+        let ad = SafeTensors::deserialize(map)?;
         let jobs = adapter_jobs_with_aliases(st, &ad, (*strength, *clip_strength), &aliases)?;
         let count = jobs.len();
         let mut inactive = 0;
-        for MergeJob {
-            key,
-            w,
-            dn,
-            up,
-            o,
-            i,
-            r,
-            s,
-        } in jobs
-        {
-            // SDXL uses CLIP-L's penultimate hidden state (text.rs: layers 0..11).
-            // Some checkpoints, including WAI v17, store NaNs in the unused final layer.
-            // Keep those weights untouched; never suppress errors in active layers.
-            if key.starts_with("conditioner.embedders.0.transformer.text_model.encoder.layers.11.")
+        for job in jobs {
+            // WAI v17 stores NaNs in the unused final CLIP-L layer.
+            if job
+                .key
+                .starts_with("conditioner.embedders.0.transformer.text_model.encoder.layers.11.")
             {
                 inactive += 1;
                 continue;
             }
-            if s == 0.0 {
+            if job.s == 0. {
                 continue;
             }
-            let full = st.tensor(&key)?;
-            let offset = w.data().as_ptr() as usize - full.data().as_ptr() as usize;
-            let len = w.data().len();
-            if overlay.file.is_none() {
-                overlay.file = Some(tempfile::tempfile()?);
-            }
-            let file = overlay.file.as_ref().unwrap();
-            let prior = overlay.ranges.get(&key);
-            let mut previous = Vec::new();
-            if let Some(range) = prior {
-                previous.resize(len, 0);
-                file.read_exact_at(&mut previous, (range.start + offset) as u64)?;
-            }
-            let has_prior = prior.is_some();
-            let start = if let Some(range) = prior {
-                range.start
-            } else {
-                let start = end;
-                end = end
-                    .checked_add(full.data().len())
-                    .context("overlay too large")?;
-                // Only split CLIP-G QKV needs to retain untouched slices.
-                if offset != 0 || len != full.data().len() {
-                    file.write_all_at(full.data(), start as u64)?;
-                }
-                overlay.ranges.insert(key.clone(), start..end);
-                start
-            };
-            objc::rc::autoreleasepool(|| {
-                fold_weight(
-                    g,
-                    if has_prior { &previous } else { w.data() },
-                    &dn,
-                    &up,
-                    o,
-                    i,
-                    r,
-                    s,
-                    |raw| {
-                        file.write_all_at(raw, (start + offset) as u64)?;
-                        Ok(())
-                    },
-                )
-            })
-            .with_context(|| {
-                format!("fold adapter {path}, target {key}, shape {o}x{i}, rank {r}")
-            })?;
+            let full = st.tensor(&job.key)?;
+            grouped
+                .entry(full.data().as_ptr() as usize)
+                .or_default()
+                .push((index, job));
         }
-        reports.push(json!({"path": path, "scale": strength, "clip_scale": clip_strength, "targets": count, "inactive_clip_l_targets": inactive}));
+        reports.push(json!({"path":path,"scale":strength,"clip_scale":clip_strength,"targets":count,"inactive_clip_l_targets":inactive}));
+    }
+    if !grouped.is_empty() {
+        let file = tempfile::tempfile()?;
+        let mut end = 0usize;
+        for jobs in grouped.into_values() {
+            let key = &jobs[0].1.key;
+            let full = st.tensor(key)?;
+            let start = end;
+            end = end
+                .checked_add(full.data().len())
+                .context("overlay too large")?;
+            objc::rc::autoreleasepool(|| -> Result<()> {
+                let buffer = load(full.data())?;
+                for (index, job) in &jobs {
+                    let offset = job.w.data().as_ptr() as usize - full.data().as_ptr() as usize;
+                    fold_buffer(
+                        g, &buffer, offset, &job.dn, &job.up, job.o, job.i, job.r, job.s,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "fold adapter {}, target {}, shape {}x{}, rank {}",
+                            specs[*index].0, key, job.o, job.i, job.r
+                        )
+                    })?;
+                }
+                // Only the final rounded tensor is written. Untouched slices
+                // still contain the original checkpoint words.
+                let raw = unsafe {
+                    std::slice::from_raw_parts(buffer.contents().cast::<u8>(), full.data().len())
+                };
+                file.write_all_at(raw, start as u64)?;
+                Ok(())
+            })?;
+            overlay.ranges.insert(key.clone(), start..end);
+        }
+        overlay.file = Some(file);
     }
     if let Some(file) = &overlay.file {
         // write_all_at completed synchronously. Mapping observes the same file's
@@ -391,10 +381,15 @@ mod tests {
         assert_eq!(actual.tensor(key)?.data(), half_bytes(&expected));
         let g = Gpu::new(crate::gpu::GpuConfig::default())?;
         let base_st = SafeTensors::deserialize(&base)?;
-        let (overlay, report) = fold_adapters(&g, &base_st, &[(paths[1].clone(), 0.5, 0.5)])?;
+        let (overlay, report) =
+            fold_adapters(&g, &base_st, &[(paths[1].clone(), 0.5, 0.5)], |raw| {
+                Ok(g.data(raw))
+            })?;
         assert_eq!(overlay.get(key).unwrap(), half_bytes(&expected));
         assert_eq!(report[0]["targets"], 1);
-        let (zero, _) = fold_adapters(&g, &base_st, &[(paths[1].clone(), 0., 0.)])?;
+        let (zero, _) = fold_adapters(&g, &base_st, &[(paths[1].clone(), 0., 0.)], |raw| {
+            Ok(g.data(raw))
+        })?;
         assert!(zero.is_empty());
         let (both, _) = fold_adapters(
             &g,
@@ -403,6 +398,7 @@ mod tests {
                 (paths[1].clone(), 0.5, 0.5),
                 (paths[1].clone(), -0.25, -0.25),
             ],
+            |raw| Ok(g.data(raw)),
         )?;
         let expected_both: Vec<_> = expected
             .iter()
@@ -466,6 +462,7 @@ mod tests {
             &g,
             &st,
             &[(file.0.to_string_lossy().into_owned(), 1.0, 1.0)],
+            |raw| Ok(g.data(raw)),
         )?;
         assert!(overlay.is_empty());
         assert_eq!(report[0]["targets"], 1);
@@ -518,6 +515,12 @@ mod tests {
             .map(|v| half::f16::from_f32(v).to_bits())
             .collect();
         assert_eq!(result, crate::util::bytes(&expected));
+        let buffer = g.data(base.tensor(key)?.data());
+        fold_buffer(&g, &buffer, 8, dn, up, *o, *i, *r, *s)?;
+        let raw = unsafe { std::slice::from_raw_parts(buffer.contents().cast::<u8>(), 24) };
+        assert_eq!(&raw[..8], &[0; 8]);
+        assert_eq!(&raw[8..16], result);
+        assert_eq!(&raw[16..], &[0; 8]);
         Ok(())
     }
     #[test]
