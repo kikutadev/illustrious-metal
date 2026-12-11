@@ -11,6 +11,10 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - Publish original artwork only after the owner has explicitly marked that exact image Like in Stock. AI scores, technical success and absence of a rejection are not approval. Keep all other candidates local. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
+## Current pass: native VAE encode/decode sockets
+
+Apply the native VAE socket design to SDXL without loading a second Torch VAE. Use direct float32 image and unnormalized latent transfer, mean-posterior encoding, bounded sequential batches with VAE-only weight residency, and preserve the normalized standalone latent convention. Verify actual VAEDecode/VAEEncode graph contracts and native parity.
+
 ## Current pass: compact ControlNet residuals
 
 Retain incoming FP16 residuals as half words through CPU storage and Metal upload; widen only at the FP32 addition, preserving native skip precision. Test all SDXL residual sites and mixed wire formats against the previous predictor and real standard ControlLoRA graphs. Reduce unnecessary CPU/GPU buffer copies and maintain exact results.
