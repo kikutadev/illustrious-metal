@@ -131,7 +131,11 @@ def main():
                 def submit(graph, name):
                     prompt_id = request("/prompt",{"prompt":graph})["prompt_id"]
                     while True:
-                        history = request("/history/"+prompt_id)
+                        try:
+                            history = request("/history/"+prompt_id)
+                        except (TimeoutError,ConnectionError):
+                            time.sleep(1)
+                            continue
                         if prompt_id in history:
                             result = history[prompt_id]
                             (output/(name+"-history.json")).write_text(json.dumps(result,indent=2))
