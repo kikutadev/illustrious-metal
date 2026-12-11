@@ -259,3 +259,7 @@ References:
 ## Development
 
 One Cargo package, one executable, shared inference and diagnostics. Test with `cargo test --locked`; build with `cargo build --release --locked`. Current tested hardware: M1 Max. Next: public benchmark harness, more high-resolution model-quality checks, and wider Apple GPU coverage.
+
+### Rank-one LoRA merge specialization
+
+Use an outer-product Metal kernel for FP16 rank-one adapters instead of padded matrix tiles. WAI v17, Color Temperature Slider 0.6 (CLIP 0), 512×768, 2 steps, seed 42, stream/direct-read: alternating old/new/new/old wall times 12.581/5.589/9.755/6.468 s. All four final latent SHA256 values identical (e339138c2aaeb59e087f6c93afaffb57a25c060353c97cc07308a4c7897befe7). Other GPU work overlapped, so no isolated speedup claim. Initial kernel registry omission was caught by regression testing and corrected before the successful runs.

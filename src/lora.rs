@@ -373,19 +373,26 @@ fn fold_weight<T>(
         )
     };
     let p = [o as u32, i as u32, r as u32, s.to_bits()];
+    let rank_one = half && r == 1;
     let tile = if half { 64 } else { 16 };
     g.run(|c| {
         g.encode(
             c,
-            if half {
+            if rank_one {
+                "lora_merge_rank1"
+            } else if half {
                 "lora_merge"
             } else {
                 "lora_merge_float"
             },
             &[&ub, &db, &wb],
             &p,
-            size(i.div_ceil(tile), o.div_ceil(tile)),
-            if half { 128 } else { 256 },
+            if rank_one {
+                size(i.div_ceil(256), o)
+            } else {
+                size(i.div_ceil(tile), o.div_ceil(tile))
+            },
+            if half && !rank_one { 128 } else { 256 },
             true,
         )
     })?;

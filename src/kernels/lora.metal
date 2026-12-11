@@ -1,3 +1,15 @@
+// Rank-one sliders are an outer product; no padded matrix tiles or barriers.
+kernel void lora_merge_rank1(device const half* up [[buffer(0)]],
+ device const half* down [[buffer(1)]],device half* w [[buffer(2)]],
+ constant uint* p [[buffer(3)]],uint2 g [[threadgroup_position_in_grid]],
+ uint tid [[thread_index_in_threadgroup]]) {
+    uint row=g.y, col=g.x*256+tid, i=p[1];
+    if(row>=p[0]||col>=i)return;
+    uint ix=row*i+col;
+    float sum=float(up[row])*float(down[col]);
+    w[ix]=half(float(w[ix])+as_type<float>(p[3])*sum);
+}
+
 // One 64x64 output tile: Up[O,R] times Down[R,I], FP32 accumulation.
 // Store the merged checkpoint directly, including edge tiles.
 kernel void lora_merge(device const half* x [[buffer(0)]],device const half* w [[buffer(1)]],
