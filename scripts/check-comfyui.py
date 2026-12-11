@@ -44,6 +44,7 @@ def main():
     parser.add_argument("--mps", action="store_true", help="Also render an ordinary ComfyUI KSampler graph (seed matched, not noise matched)")
     parser.add_argument("--edit", action="store_true", help="Test a masked edit and verify exact outside-mask pixels")
     parser.add_argument("--shared", action="store_true", help="Use shared standard NOISE/SIGMAS/LATENT and compare native and MPS samplers")
+    parser.add_argument("--native-vae",action="store_true",help="Use native VAE sockets in the checkpoint loader")
     parser.add_argument("--native-checkpoint", action="store_true", help="Test zero-stock-UNet checkpoint loader instead of wrapper")
     parser.add_argument("--native-model", action="store_true", help="Test standard KSampler with native MODEL wrapper and compare stock")
     parser.add_argument("--conditioned", action="store_true", help="Share the actual standard SDXL CONDITIONING tensors with native sampling")
@@ -242,6 +243,7 @@ def main():
                     })
                     if args.native_checkpoint:
                         graph["100"]={"class_type":"IllustriousMetalCheckpoint","inputs":{"checkpoint":checkpoint.name,"loras":[str(len(adapters)+2),0],"resident_mib":0 if args.compare_resident else args.resident_mib}}
+                        if args.native_vae:graph["100"]["inputs"]["native_vae"]=True
                         del graph["101"]
                         del graph["102"]
                         graph["106"]["inputs"]["model"]=["100",0]

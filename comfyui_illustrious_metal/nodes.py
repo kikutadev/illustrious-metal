@@ -228,12 +228,56 @@ class IllustriousMetalEdit(IllustriousMetalGenerate):
                              init_image=image, mask=mask, denoise=denoise)
 
 
+class NativeVAE:
+    def __init__(self,checkpoint):
+        self.checkpoint=str(checkpoint)
+        self.signature=(_signature(checkpoint),_signature(render_client._binary()))
+
+    def _call(self,tensor,encode):
+        if self.signature!=(_signature(self.checkpoint),_signature(render_client._binary())):
+            raise ValueError("Illustrious VAE files changed; reload checkpoint")
+        return render_client.vae_io(self.checkpoint,tensor,encode)
+
+    def encode(self,pixels):
+        return self._call(pixels,True)
+
+    def decode(self,samples):
+        return self._call(samples,False)
+
+    def encode_tiled(self,*args,**kwargs):
+        raise ValueError("Use ordinary VAEEncode with native Illustrious VAE")
+
+    def decode_tiled(self,*args,**kwargs):
+        raise ValueError("Use ordinary VAEDecode with native Illustrious VAE")
+
+    def temporal_compression_decode(self):
+        return None
+
+    def spacial_compression_decode(self):
+        return 8
+
+
+class IllustriousMetalVAELoader:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required":{"checkpoint":(_files("checkpoints"),)}}
+    RETURN_TYPES=("VAE",)
+    FUNCTION="load"
+    CATEGORY="Illustrious Metal"
+    @classmethod
+    def IS_CHANGED(cls,checkpoint,**kwargs):
+        return (_signature(folder_paths.get_full_path_or_raise("checkpoints",checkpoint)),_signature(render_client._binary()))
+    def load(self,checkpoint):
+        return (NativeVAE(folder_paths.get_full_path_or_raise("checkpoints",checkpoint)),)
+
+
 class IllustriousMetalCheckpoint:
     @classmethod
     def INPUT_TYPES(cls):
         return {"required":{"checkpoint":(_files("checkpoints"),)},
                 "optional":{"loras":("ILLUSTRIOUS_METAL_LORAS",),
-                            "resident_mib":("INT",{"default":0,"min":0,"max":8192,"step":512})}}
+                            "resident_mib":("INT",{"default":0,"min":0,"max":8192,"step":512}),
+                            "native_vae":("BOOLEAN",{"default":False})}}
     RETURN_TYPES=("MODEL","CLIP","VAE")
     FUNCTION="load"
     CATEGORY="Illustrious Metal"
@@ -243,10 +287,10 @@ class IllustriousMetalCheckpoint:
         binary = render_client._binary()
         return (_signature(binary),_signature(folder_paths.get_full_path_or_raise("checkpoints",checkpoint)))
 
-    def load(self,checkpoint,loras=None,resident_mib=0):
+    def load(self,checkpoint,loras=None,resident_mib=0,native_vae=False):
         from .checkpoint import load_native_checkpoint
         path=folder_paths.get_full_path_or_raise("checkpoints",checkpoint)
-        return load_native_checkpoint(path,render_client._predictor_command(path,loras,apply_clip=True,resident_mib=resident_mib),folder_paths.get_folder_paths("embeddings"),loras)
+        return load_native_checkpoint(path,render_client._predictor_command(path,loras,apply_clip=True,resident_mib=resident_mib),folder_paths.get_folder_paths("embeddings"),loras,native_vae=native_vae)
 
 
 class IllustriousMetalModel:

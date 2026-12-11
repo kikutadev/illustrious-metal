@@ -53,6 +53,13 @@ impl Model<'_> {
         Ok(y)
     }
     pub fn encode_mean(&self, rgb: &[f32], h: usize, w: usize) -> Result<Vec<f32>> {
+        Ok(self
+            .encode_mean_unscaled(rgb, h, w)?
+            .into_iter()
+            .map(|v| v * 0.13025)
+            .collect())
+    }
+    pub(crate) fn encode_mean_unscaled(&self, rgb: &[f32], h: usize, w: usize) -> Result<Vec<f32>> {
         ensure!(
             self.state.batch.get() == 1 && rgb.len() == h * w * 3 && h % 8 == 0 && w % 8 == 0,
             "VAE input"
@@ -86,7 +93,7 @@ impl Model<'_> {
         );
         Ok(moments
             .chunks_exact(8)
-            .flat_map(|p| p[..4].iter().map(|v| v * 0.13025))
+            .flat_map(|p| p[..4].iter().copied())
             .collect())
     }
 }
@@ -349,5 +356,142 @@ impl Model<'_> {
             1,
             1,
         )
+    }
+}
+
+/// Direct single-frame batch transport for ordinary VAEEncode/VAEDecode.
+/// The wire layout is NHWC, with unnormalized SDXL latents and [0,1] RGB.
+pub(crate) fn io_batch(args: &[String]) -> Result<()> {
+    use crate::{args::Options, Checkpoint, Session, SessionConfig};
+    use std::io::Write;
+    use std::path::Path;
+    ensure!(
+        args.len() == 7,
+        "vae-io CHECKPOINT encode|decode INPUT_F32 WIDTH HEIGHT COUNT OUTPUT_F32"
+    );
+    let encode = match args[1].as_str() {
+        "encode" => true,
+        "decode" => false,
+        _ => bail!("expected encode or decode"),
+    };
+    let (w, h, count): (usize, usize, usize) =
+        (args[3].parse()?, args[4].parse()?, args[5].parse()?);
+    let minimum = if encode { 256 } else { 64 };
+    ensure!(
+        (minimum..=2048).contains(&w)
+            && (minimum..=2048).contains(&h)
+            && w % 32 == 0
+            && h % 32 == 0
+            && (1..=32).contains(&count)
+            && w * h * count <= 16 * 1024 * 1024,
+        "invalid VAE geometry or batch"
+    );
+    let out = Path::new(&args[6]);
+    ensure!(!out.exists(), "output already exists");
+    let stride = if encode { w * h * 3 } else { w / 8 * h / 8 * 4 };
+    let input = fs::File::open(&args[2])?;
+    ensure!(
+        input.metadata()?.len() == (stride * count * 4) as u64,
+        "invalid VAE input size"
+    );
+    let raw = crate::util::raw(&args[2])?;
+    ensure!(
+        raw.len() == stride * count
+            && raw
+                .iter()
+                .all(|v| v.is_finite() && (!encode || (0. ..=1.).contains(v))),
+        "invalid VAE input values"
+    );
+    let mut opts=Options::parse(&"--preset stream --direct-weight-read --vae-norm-fused --vae-residual-fused --vae-wg-up --vae-wg4 --wg-aligned".split_whitespace().map(str::to_owned).collect::<Vec<_>>())?;
+    opts.apply_preset("render")?;
+    let mut config = SessionConfig::parse(&opts, "render", false)?;
+    // Cache only actual prepared VAE weights, not the U-Net. One image's
+    // activations at a time; a small resident budget is used only for batches.
+    config.weights.resident = count > 1;
+    config.weights.resident_limit = 256 * 1048576;
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let start = Instant::now();
+    let checkpoint = unsafe { Checkpoint::open(&args[0])? };
+    let session = Session::new(&checkpoint, config)?;
+    for (i, row) in raw.chunks_exact(stride).enumerate() {
+        let output = objc::rc::autoreleasepool(|| -> Result<Vec<f32>> {
+            let model = session.model();
+            let values = if encode {
+                let rgb: Vec<f32> = row.iter().map(|v| v * 2. - 1.).collect();
+                model.encode_mean_unscaled(&rgb, h, w)?
+            } else {
+                let x = model.from_vec(row, h / 8, w / 8, 4)?;
+                let image = model.decode(x)?;
+                let mut rgb = model.g.read_tensor(&image)?;
+                ensure!(rgb.iter().all(|v| v.is_finite()), "nonfinite decoded image");
+                for v in &mut rgb {
+                    *v = (*v * 0.5 + 0.5).clamp(0., 1.);
+                }
+                rgb
+            };
+            model.g.flush()?;
+            model.g.clear_scratch()?;
+            Ok(values)
+        })?;
+        ensure!(
+            output.len() == if encode { w / 8 * h / 8 * 4 } else { w * h * 3 },
+            "invalid VAE output shape"
+        );
+        tmp.write_all(crate::util::bytes(&output))?;
+        eprintln!("decoded {}/{}", i + 1, count);
+    }
+    tmp.persist_noclobber(out)?;
+    let model = session.model();
+    println!(
+        "{}",
+        serde_json::json!({"mode":args[1],"images":count,"seconds":start.elapsed().as_secs_f64(),"cached_weight_bytes":model.weights.cached_bytes(),"sampled_metal_peak_bytes":model.g.peak_bytes(),"weight_metrics":model.weights.metrics()})
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod io_tests {
+    use super::*;
+    #[test]
+    fn invalid_io_never_opens_checkpoint_or_publishes() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let src = d.path().join("input.f32");
+        let out = d.path().join("output.f32");
+        let args = |mode: &str, w: &str, h: &str, n: &str| {
+            vec![
+                "missing-checkpoint".into(),
+                mode.into(),
+                src.to_string_lossy().into_owned(),
+                w.into(),
+                h.into(),
+                n.into(),
+                out.to_string_lossy().into_owned(),
+            ]
+        };
+        fs::write(&src, crate::util::bytes(&[0f32]))?;
+        assert!(io_batch(&args("decode", "64", "64", "1"))
+            .unwrap_err()
+            .to_string()
+            .contains("size"));
+        assert!(io_batch(&args("decode", "65", "64", "1"))
+            .unwrap_err()
+            .to_string()
+            .contains("geometry"));
+        fs::write(&src, crate::util::bytes(&vec![f32::NAN; 8 * 8 * 4]))?;
+        assert!(io_batch(&args("decode", "64", "64", "1"))
+            .unwrap_err()
+            .to_string()
+            .contains("values"));
+        fs::write(&src, crate::util::bytes(&vec![1.1f32; 256 * 256 * 3]))?;
+        assert!(io_batch(&args("encode", "256", "256", "1"))
+            .unwrap_err()
+            .to_string()
+            .contains("values"));
+        assert!(!out.exists());
+        Ok(())
     }
 }

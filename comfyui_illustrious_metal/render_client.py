@@ -71,6 +71,10 @@ def _run(cmd, log, steps=None, count=1):
             lines = pending.split(b"\n")
             pending = lines.pop()
             for line in lines:
+                vae_match = re.fullmatch(rb"decoded (\d+)/(\d+)",line)
+                if vae_match:
+                    progress.update_absolute(int(vae_match[1]),int(vae_match[2]))
+                    continue
                 match = re.match(rb"step (\d+)/(\d+) ", line)
                 if match:
                     step, total = int(match[1]), int(match[2])
@@ -249,3 +253,35 @@ def generate(checkpoint, positive, negative, width, height, seed, steps,
             samples = _read_latent(prefix,width,height)[None]
             return (*result, {"samples": torch.from_numpy(samples)})
         return result
+
+def vae_io(checkpoint,tensor,encode):
+    if not isinstance(tensor,torch.Tensor) or tensor.ndim!=4 or not tensor.is_floating_point():
+        raise ValueError("Expected a floating point SDXL IMAGE or LATENT batch")
+    if encode:
+        count,h,w,c=tensor.shape
+        if c!=3:raise ValueError("Expected RGB IMAGE")
+        data=tensor
+    else:
+        count,c,h,w=tensor.shape
+        if c!=4:raise ValueError("Expected four-channel SDXL LATENT")
+        h,w=h*8,w*8
+        data=tensor.permute(0,2,3,1)
+    minimum=256 if encode else 64
+    if not (1<=count<=32 and minimum<=h<=2048 and minimum<=w<=2048 and h%32==w%32==0 and count*h*w<=16*1024*1024):
+        raise ValueError("Invalid SDXL VAE dimensions or batch")
+    raw=data.detach().cpu().float().contiguous().numpy().astype("<f4",copy=False)
+    if not np.isfinite(raw).all() or (encode and (raw.min()<0 or raw.max()>1)):
+        raise ValueError("Invalid VAE input values")
+    model_management.unload_all_models()
+    model_management.soft_empty_cache()
+    with tempfile.TemporaryDirectory(prefix="illustrious-vae-") as d:
+        root=Path(d);source=root/"input.f32";output=root/"output.f32"
+        raw.tofile(source)
+        _run([str(_binary()),"vae-io",str(checkpoint),"encode" if encode else "decode",str(source),str(w),str(h),str(count),str(output)],root/"vae.log",steps=count)
+        shape=(count,h//8,w//8,4) if encode else (count,h,w,3)
+        if output.stat().st_size!=int(np.prod(shape))*4:
+            raise RuntimeError("Invalid native VAE output size")
+        result=np.fromfile(output,dtype="<f4").reshape(shape)
+        if not np.isfinite(result).all() or (not encode and (result.min()<0 or result.max()>1)):
+            raise RuntimeError("Invalid native VAE output values")
+        return torch.from_numpy(np.ascontiguousarray(result.transpose(0,3,1,2) if encode else result))

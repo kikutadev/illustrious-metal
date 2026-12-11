@@ -10,7 +10,7 @@ from .control import install_control_lora_source
 from .native_diffusion import NativeDiffusion
 from .native_model import wrap_model
 
-def load_native_checkpoint(checkpoint, command, embedding_directory, loras=None):
+def load_native_checkpoint(checkpoint, command, embedding_directory, loras=None, *, native_vae=False):
     from comfy import model_base, model_detection, supported_models, sd, model_patcher
     from safetensors import safe_open
     # Use meta tensors for diffusion shape detection, never materialize the
@@ -25,7 +25,7 @@ def load_native_checkpoint(checkpoint, command, embedding_directory, loras=None)
                 if info.get_dtype()!="F16":
                     raise ValueError("Native loader requires FP16 diffusion weights")
                 weights[name]=torch.empty(info.get_shape(),dtype=torch.float16,device="meta")
-            else:
+            elif not (native_vae and name.startswith("first_stage_model.")):
                 weights[name]=f.get_tensor(name)
     if model_detection.unet_prefix_from_state_dict(weights)!=prefix:
         raise ValueError("Native loader requires an original SDXL checkpoint layout")
@@ -65,7 +65,10 @@ def load_native_checkpoint(checkpoint, command, embedding_directory, loras=None)
     patcher=NativePatcher(model,device,torch.device("cpu"))
     # Keep ordinary ComfyUI memory estimation for activations. No UNet parameter
     # bytes are counted or moved by the patcher.
-    _,clip,vae,_=sd.load_state_dict_guess_config(weights,output_model=False,embedding_directory=embedding_directory,metadata=metadata)
+    _,clip,vae,_=sd.load_state_dict_guess_config(weights,output_model=False,output_vae=not native_vae,embedding_directory=embedding_directory,metadata=metadata)
+    if native_vae:
+        from .nodes import NativeVAE
+        vae=NativeVAE(checkpoint)
     if clip is None or vae is None:
         raise ValueError("Checkpoint must include CLIP and VAE")
     from comfy import lora

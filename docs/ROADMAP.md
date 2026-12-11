@@ -13,7 +13,7 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 
 ## Current pass: native VAE encode/decode sockets
 
-Apply the native VAE socket design to SDXL without loading a second Torch VAE. Use direct float32 image and unnormalized latent transfer, mean-posterior encoding, bounded sequential batches with VAE-only weight residency, and preserve the normalized standalone latent convention. Verify actual VAEDecode/VAEEncode graph contracts and native parity.
+Apply the native VAE socket design to SDXL without loading a second Torch VAE. Use direct float32 image and unnormalized latent transfer, mean-posterior encoding, bounded sequential batches with VAE-only weight residency, and preserve the normalized standalone latent convention. Verify actual VAEDecode/VAEEncode graph contracts and native parity. Implemented direct float32 NHWC transport, unscaled mean encoder, bounded VAE-only weight residency and optional checkpoint native VAE without Torch VAE allocation. Real WAI v17 checkpoint plus mocked native child standard VAEEncode/VAEDecode CPU test and input rejection passed. GPU batch/single/prior PNG parity submitted; result pending. Original art draft and paired USNR comparison submitted; no new approved artwork publication.
 
 ## Current pass: compact ControlNet residuals
 
