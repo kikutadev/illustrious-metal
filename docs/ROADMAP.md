@@ -11,6 +11,10 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - Publish original artwork only after the owner has explicitly marked that exact image Like in Stock. AI scores, technical success and absence of a rejection are not approval. Keep all other candidates local. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
+## Current pass: exact context wire reuse
+
+Port Anima's validated context references to SDXL's existing stable LRU slots (one or two). Move incoming context into its owning slot without an additional full copy, preserve ADM and ControlNet frame ordering and bitwise comparison. Test eviction, batches, geometry and changed ADM on the real predictor, and standard ComfyUI graphs.
+
 ## Current pass: real loader regression and interoperability
 
 Qualify the strict adapter boundary using actual standard KSampler graphs and mixed CLIP/MODEL strengths. Remove duplicate adapter serialization copies, validate aliases consistently across ordinary pair spellings, and exercise all three native packages in the same Comfy process. Keep independent repos. Compare original artwork privately with reproducible prompt and LoRA settings; publish only exact owner-liked output.
