@@ -26,7 +26,8 @@ w.write(b'ready\\n'); w.flush()
 while line:=r.readline():
  h=json.loads(line); n=h['batch']*h['width']*h['height']*4*4
  x=r.read(n)
- r.read(h['batch']*(h['tokens']*2048+2816)*4)
+ if 'context_slot' not in h:r.read(h['batch']*h['tokens']*2048*4)
+ r.read(h['batch']*2816*4)
  w.write(x);w.flush()
 """
 
@@ -109,6 +110,25 @@ class NativeModelTests(unittest.TestCase):
         self.assertEqual(len(writes[5]),1*2*2*1280*4)
         self.assertTrue(np.array_equal(np.frombuffer(writes[4],dtype="<f2").astype(np.float32),half.permute(0,2,3,1).float().reshape(-1).numpy()))
         self.assertTrue(np.array_equal(np.frombuffer(writes[5],dtype="<f4"),fp32.permute(0,2,3,1).reshape(-1).numpy()))
+
+    def test_context_wire_stable_slots_and_adm(self):
+        import json
+        p=transport.Predictor(["engine","--kv-contexts","2"])
+        p.child=object()
+        writes=[]
+        p._write=lambda value:writes.append(bytes(value))
+        p._read=lambda n:bytearray(n)
+        x=torch.zeros(1,4,8,8);adm=torch.ones(1,2816)
+        a=torch.zeros(1,77,2048);b=a+1;c=a+2
+        for context,slot in [(a,None),(b,None),(a,0),(c,None),(a,0),(b,None)]:
+            writes.clear()
+            p.evaluate(x,999,context,adm)
+            self.assertEqual(json.loads(writes[0]).get("context_slot"),slot)
+            self.assertEqual(len(writes),4 if slot is None else 3)
+            self.assertEqual(len(writes[-1]),2816*4)
+        a[0,0,0]=-0.0
+        writes.clear();p.evaluate(x,999,a,adm)
+        self.assertNotIn("context_slot",json.loads(writes[0]))
 
     def test_controllora_with_patched_base_scoped(self):
         class ControlLora: pass

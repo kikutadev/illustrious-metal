@@ -18,6 +18,8 @@ struct Request {
     control: usize,
     #[serde(default)]
     control_half: usize,
+    #[serde(default)]
+    context_slot: Option<usize>,
 }
 impl Request {
     fn parse(line: &[u8]) -> Result<Self> {
@@ -40,6 +42,10 @@ impl Request {
                 && self.timestep.is_finite()
                 && (0.0..=999.0).contains(&self.timestep),
             "invalid SDXL context/timestep"
+        );
+        ensure!(
+            self.context_slot.is_none_or(|slot| slot < 2),
+            "invalid context slot"
         );
         ensure!(self.control < (1 << 19), "invalid control residual mask");
         ensure!(
@@ -104,7 +110,7 @@ fn control_shape(req: &Request, index: usize) -> (usize, usize, usize) {
 struct Frame {
     request: Request,
     latent: Vec<f32>,
-    context: Vec<f32>,
+    context: Option<Vec<f32>>,
     adm: Vec<f32>,
     control: ControlResiduals,
     control_wire_bytes: u64,
@@ -120,7 +126,11 @@ impl Frame {
         let req = Request::parse(&line)?;
         let n = req.batch * req.width * req.height * 4;
         let latent = read_f32(input, n)?;
-        let context = read_f32(input, req.batch * req.tokens * 2048)?;
+        let context = if req.context_slot.is_none() {
+            Some(read_f32(input, req.batch * req.tokens * 2048)?)
+        } else {
+            None
+        };
         let adm = read_f32(input, req.batch * 2816)?;
         let mut control_wire_bytes = 0;
         let mut control_f32_bytes = 0;
@@ -169,14 +179,14 @@ impl ContextSlots {
             clock: 0,
         }
     }
-    fn select(&mut self, batch: usize, context: &[f32]) -> (u64, bool) {
+    fn select(&mut self, batch: usize, context: Vec<f32>) -> (u64, bool) {
         self.clock += 1;
         let hit = self.slots.iter().position(|s| {
             s.as_ref().is_some_and(|(b, c, _)| {
                 *b == batch
                     && c.len() == context.len()
                     && c.iter()
-                        .zip(context)
+                        .zip(&context)
                         .all(|(a, b)| a.to_bits() == b.to_bits())
             })
         });
@@ -196,9 +206,26 @@ impl ContextSlots {
         if let Some(i) = hit {
             self.slots[i].as_mut().unwrap().2 = self.clock;
         } else {
-            self.slots[slot] = Some((batch, context.to_vec(), self.clock));
+            self.slots[slot] = Some((batch, context, self.clock));
         }
         (slot as u64, hit.is_some())
+    }
+    fn reference(&mut self, batch: usize, tokens: usize, slot: usize) -> Result<u64> {
+        let (b, values, stamp) = self
+            .slots
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .context("missing cached context slot")?;
+        ensure!(
+            *b == batch && values.len() == batch * tokens * 2048,
+            "cached context shape mismatch"
+        );
+        self.clock += 1;
+        *stamp = self.clock;
+        Ok(slot as u64)
+    }
+    fn values(&self, slot: u64) -> &[f32] {
+        &self.slots[slot as usize].as_ref().unwrap().1
     }
 }
 pub(crate) fn run(args: &[String]) -> Result<()> {
@@ -251,6 +278,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let mut contexts = ContextSlots::new(slots);
     let mut context_hits = 0u64;
     let mut context_misses = 0u64;
+    let mut omitted_context_bytes = 0usize;
     let mut control_wire_bytes = 0u64;
     let mut control_f32_bytes = 0u64;
     while let Some(frame) = Frame::read(&mut input)? {
@@ -266,7 +294,14 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         control_wire_bytes += wire;
         control_f32_bytes += expanded;
         let n = x.len();
-        let (slot, hit) = contexts.select(req.batch, &context);
+        let (slot, hit) = match req.context_slot {
+            Some(index) => {
+                let id = contexts.reference(req.batch, req.tokens, index)?;
+                omitted_context_bytes += req.batch * req.tokens * 2048 * 4;
+                (id, true)
+            }
+            None => contexts.select(req.batch, context.context("missing full context")?),
+        };
         if hit {
             context_hits += 1;
         } else {
@@ -285,7 +320,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             let x = model.g.upload(&x, req.height * req.batch, req.width, 4)?;
             let y = model.unet_adm(
                 x,
-                &context,
+                contexts.values(slot),
                 &adm,
                 req.timestep,
                 req.batch,
@@ -304,7 +339,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     }
     model.g.flush()?;
     eprintln!(
-        "predictor context hits={context_hits} misses={context_misses} control_wire_bytes={control_wire_bytes} control_f32_bytes={control_f32_bytes} adm_hits={} sampled_metal_peak_bytes={} resident_bytes={} weight_metrics={}",
+        "predictor context hits={context_hits} misses={context_misses} omitted_context_bytes={omitted_context_bytes} control_wire_bytes={control_wire_bytes} control_f32_bytes={control_f32_bytes} adm_hits={} sampled_metal_peak_bytes={} resident_bytes={} weight_metrics={}",
         model.state.external_adm_hits.get(), model.g.peak_bytes(), model.weights.cached_bytes(), model.weights.metrics()
     );
     Ok(())
@@ -316,16 +351,29 @@ mod tests {
     #[test]
     fn context_slots_compare_bits_batch_and_evict_lru() {
         let mut c = ContextSlots::new(2);
-        assert_eq!(c.select(1, &[1., 0.]), (0, false));
-        assert_eq!(c.select(1, &[1., -0.]), (1, false));
-        assert_eq!(c.select(1, &[1., 0.]), (0, true));
-        assert_eq!(c.select(2, &[1., 0.]), (1, false));
-        assert_eq!(c.select(1, &[1., 0.]), (0, true));
-        assert_eq!(c.select(1, &[1., -0.]), (1, false));
+        assert_eq!(c.select(1, vec![1., 0.]), (0, false));
+        assert_eq!(c.select(1, vec![1., -0.]), (1, false));
+        assert_eq!(c.select(1, vec![1., 0.]), (0, true));
+        assert_eq!(c.select(2, vec![1., 0.]), (1, false));
+        assert_eq!(c.select(1, vec![1., 0.]), (0, true));
+        assert_eq!(c.select(1, vec![1., -0.]), (1, false));
         let mut c = ContextSlots::new(1);
-        assert_eq!(c.select(1, &[1.]), (0, false));
-        assert_eq!(c.select(1, &[2.]), (0, false));
-        assert_eq!(c.select(1, &[1.]), (0, false));
+        assert_eq!(c.select(1, vec![1.]), (0, false));
+        assert_eq!(c.select(1, vec![2.]), (0, false));
+        assert_eq!(c.select(1, vec![1.]), (0, false));
+    }
+    #[test]
+    fn cached_reference_validates_shape_and_updates_lru() -> Result<()> {
+        let mut c = ContextSlots::new(2);
+        assert!(c.reference(1, 1, 0).is_err());
+        c.select(1, vec![1.; 2048]);
+        c.select(2, vec![2.; 4096]);
+        assert!(c.reference(2, 1, 0).is_err());
+        assert!(c.reference(1, 2, 0).is_err());
+        assert_eq!(c.reference(1, 1, 0)?, 0);
+        assert_eq!(c.select(1, vec![3.; 2048]), (1, false));
+        assert_eq!(c.values(0), &[1.; 2048]);
+        Ok(())
     }
     #[test]
     fn half_control_wire_is_exact() {
@@ -353,7 +401,7 @@ mod tests {
         let mut input = io::Cursor::new(&wire);
         let frame = Frame::read(&mut input)?.unwrap();
         assert_eq!(frame.latent.len(), 256);
-        assert_eq!(frame.context.len(), 2048);
+        assert_eq!(frame.context.unwrap().len(), 2048);
         assert_eq!(frame.adm.len(), 2816);
         assert!(frame.control[0].as_ref().unwrap().iter().all(|v| *v == 1.));
         assert!(frame.control[9].is_none());
@@ -394,6 +442,7 @@ mod tests {
             timestep: 999.,
             control: 0,
             control_half: 0,
+            context_slot: None,
         };
         assert!(r.validate().is_ok());
         r.width = 8;

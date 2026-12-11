@@ -17,11 +17,17 @@ class Predictor:
     def __init__(self, command):
         self.command = tuple(command)
         self.child = None
+        count=int(self.command[self.command.index("--kv-contexts")+1]) if "--kv-contexts" in self.command else 1
+        if count not in (1,2):raise ValueError("Expected one or two native context slots")
+        self.contexts=[None]*count
+        self.recent=[]
 
     @contextlib.contextmanager
     def session(self):
         if self.child is not None:
             raise RuntimeError("Concurrent Illustrious Metal sampling is unsupported")
+        self.contexts[:]=[None]*len(self.contexts)
+        self.recent.clear()
         with tempfile.TemporaryFile() as log:
             self.child = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0)
             try:
@@ -35,6 +41,8 @@ class Predictor:
                 raise
             finally:
                 child, self.child = self.child, None
+                self.contexts[:]=[None]*len(self.contexts)
+                self.recent.clear()
                 if child.poll() is None:
                     try:
                         child.stdin.close()
@@ -101,9 +109,16 @@ class Predictor:
             header["control"]=mask
         if half_mask:
             header["control_half"]=half_mask
-        self._write(json.dumps(header).encode()+b"\n")
-        for a in (x.permute(0,2,3,1),context,adm):
-            self._write_tensor(a)
+        ctx=context.detach().cpu().float().contiguous().numpy().astype("<f4",copy=False)
+        if not np.isfinite(ctx).all():
+            raise ValueError("Nonfinite native context")
+        bits=ctx.view("<u4")
+        hit=next((i for i,value in enumerate(self.contexts) if value is not None and np.array_equal(value,bits)),None)
+        if hit is not None:header["context_slot"]=hit
+        self._write(json.dumps(header,allow_nan=False).encode()+b"\n")
+        self._write_tensor(x.permute(0,2,3,1))
+        if hit is None:self._write(memoryview(ctx).cast("B"))
+        self._write_tensor(adm)
         for i,value in enumerate(entries):
             if value is not None:
                 self._write_tensor(value.permute(0,2,3,1),bool(half_mask & (1<<i)))
@@ -113,4 +128,11 @@ class Predictor:
         result = np.frombuffer(data,dtype="<f4").reshape(b,h,w,4).transpose(0,3,1,2)
         if not np.isfinite(result).all():
             raise RuntimeError("Nonfinite native epsilon response")
+        if hit is None:
+            slot=next((i for i,value in enumerate(self.contexts) if value is None),None)
+            if slot is None:slot=self.recent[-1]
+            self.contexts[slot]=bits.copy()
+        else:slot=hit
+        if slot in self.recent:self.recent.remove(slot)
+        self.recent.insert(0,slot)
         return torch.from_numpy(np.ascontiguousarray(result)).to(x.device)

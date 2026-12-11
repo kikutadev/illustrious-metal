@@ -13,7 +13,7 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 
 ## Current pass: exact context wire reuse
 
-Port Anima's validated context references to SDXL's existing stable LRU slots (one or two). Move incoming context into its owning slot without an additional full copy, preserve ADM and ControlNet frame ordering and bitwise comparison. Test eviction, batches, geometry and changed ADM on the real predictor, and standard ComfyUI graphs.
+Port Anima's validated context references to SDXL's existing stable LRU slots (one or two). Move incoming context into its owning slot without an additional full copy, preserve ADM and ControlNet frame ordering and bitwise comparison. Test eviction, batches, geometry and changed ADM on the real predictor, and standard ComfyUI graphs. Completed real predictor regression: seven exact responses including geometry, batch, changed ADM, eviction and FP16 control residuals; 3,153,920 bytes omitted. 59 Rust and 26 Python tests pass. Six actual ComfyUI 384×512 four-step graphs with FaceLightUp and Canny ControlLoRA rank128 passed. Zero control matches baseline; active control changes RGB; standard and dedicated LoRA chains match exactly at both strengths.
 
 ## Current pass: real loader regression and interoperability
 
