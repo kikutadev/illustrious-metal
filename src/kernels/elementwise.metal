@@ -30,3 +30,12 @@ kernel void concatenate_half_control(device const float* a [[buffer(0)]],device 
     else {uint k=r*s[2]+j-s[1]; y[i]=float(b[k])+ctrl[k];}
  }
 }
+
+kernel void add_half_inplace(device float* x [[buffer(0)]],device const half* y [[buffer(1)]],constant uint& n [[buffer(2)]],uint i [[thread_position_in_grid]]){if(i<n)x[i]+=float(y[i]);}
+kernel void concatenate_half_control_half(device const float* a [[buffer(0)]],device const half* b [[buffer(1)]],device const half* ctrl [[buffer(2)]],device float* y [[buffer(3)]],constant uint* s [[buffer(4)]],uint i [[thread_position_in_grid]]){
+ uint c=s[1]+s[2],r=i/c,j=i%c;
+ if(r<s[0]) {
+    if(j<s[1]) y[i]=a[r*s[1]+j];
+    else {uint k=r*s[2]+j-s[1]; y[i]=float(b[k])+float(ctrl[k]);}
+ }
+}

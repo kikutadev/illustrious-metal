@@ -1,7 +1,10 @@
 //! Persistent local SDXL epsilon predictor, one request at a time over stdio.
 //! JSON header line followed by little-endian FP32 NHWC latent, context and ADM.
 use crate::{
-    args::Options, unet::ControlResiduals, util::bytes, Checkpoint, Session, SessionConfig,
+    args::Options,
+    unet::{ControlResidual, ControlResiduals},
+    util::bytes,
+    Checkpoint, Session, SessionConfig,
 };
 use anyhow::{ensure, Context, Result};
 use std::io::{self, BufRead, Read, Write};
@@ -73,18 +76,18 @@ fn read_f32(input: &mut impl Read, count: usize) -> Result<Vec<f32>> {
 }
 // The bridge transmits native FP16 residuals without widening them on the
 // wire. Decode exactly to the same f32 values used by the Metal addition.
-fn read_f16(input: &mut impl Read, count: usize) -> Result<Vec<f32>> {
-    let mut raw = [0u8; 65536];
-    let mut out = Vec::with_capacity(count);
-    while out.len() < count {
-        let n = (count - out.len()).min(raw.len() / 2);
-        input.read_exact(&mut raw[..n * 2])?;
-        for b in raw[..n * 2].chunks_exact(2) {
-            let value = half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32();
-            ensure!(value.is_finite(), "nonfinite predictor control input");
-            out.push(value);
-        }
+fn read_f16(input: &mut impl Read, count: usize) -> Result<Vec<u16>> {
+    let mut out = vec![0u16; count];
+    let raw = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), count * 2) };
+    input.read_exact(raw)?;
+    #[cfg(target_endian = "big")]
+    for value in &mut out {
+        *value = value.swap_bytes();
     }
+    ensure!(
+        out.iter().all(|v| v & 0x7c00 != 0x7c00),
+        "nonfinite predictor control input"
+    );
     Ok(out)
 }
 // SDXL's nine down blocks have three spatial scales. The output residuals
@@ -143,14 +146,14 @@ impl Frame {
             let count = h * w * c;
             let half = req.control_half & (1 << i) != 0;
             let residual = if half {
-                read_f16(input, count)?
+                ControlResidual::Half(read_f16(input, count)?)
             } else {
-                read_f32(input, count)?
+                ControlResidual::Float(read_f32(input, count)?)
             };
             control_wire_bytes += (count * if half { 2 } else { 4 }) as u64;
             control_f32_bytes += (count * 4) as u64;
             // Exact zero strength follows the ordinary predictor path.
-            if residual.iter().any(|&v| v != 0.) {
+            if residual.nonzero() {
                 *entry = Some(residual);
             }
         }
@@ -381,10 +384,7 @@ mod tests {
         let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let values = read_f16(&mut raw.as_slice(), words.len()).unwrap();
         for (word, value) in words.into_iter().zip(values) {
-            assert_eq!(
-                half::f16::from_bits(word).to_f32().to_bits(),
-                value.to_bits()
-            );
+            assert_eq!(word, value);
         }
         assert!(read_f16(&mut &[0, 0x7c][..], 1).is_err());
         assert!(read_f16(&mut &[0][..], 1).is_err());
@@ -403,7 +403,9 @@ mod tests {
         assert_eq!(frame.latent.len(), 256);
         assert_eq!(frame.context.unwrap().len(), 2048);
         assert_eq!(frame.adm.len(), 2816);
-        assert!(frame.control[0].as_ref().unwrap().iter().all(|v| *v == 1.));
+        assert!(
+            matches!(&frame.control[0],Some(ControlResidual::Half(v)) if v.iter().all(|&w|w==0x3c00))
+        );
         assert!(frame.control[9].is_none());
         assert_eq!(frame.control_wire_bytes, 8 * 8 * 320 * 2 + 2 * 2 * 1280 * 4);
         assert_eq!(frame.control_f32_bytes, (8 * 8 * 320 + 2 * 2 * 1280) * 4);

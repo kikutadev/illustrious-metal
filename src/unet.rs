@@ -10,7 +10,25 @@ use std::fs;
 use std::time::Instant;
 
 // SDXL control residual order: down blocks 0..8, middle, up skip blocks 0..8.
-pub(crate) type ControlResiduals = [Option<Vec<f32>>; 19];
+pub(crate) enum ControlResidual {
+    Float(Vec<f32>),
+    Half(Vec<u16>),
+}
+impl ControlResidual {
+    pub(crate) fn nonzero(&self) -> bool {
+        match self {
+            Self::Float(v) => v.iter().any(|&x| x != 0.),
+            Self::Half(v) => v.iter().any(|&x| x & 0x7fff != 0),
+        }
+    }
+    fn storage(&self) -> (&[u8], usize, bool) {
+        match self {
+            Self::Float(v) => (bytes(v), v.len(), false),
+            Self::Half(v) => (bytes(v), v.len(), true),
+        }
+    }
+}
+pub(crate) type ControlResiduals = [Option<ControlResidual>; 19];
 fn sinusoidal(t: f32, d: usize) -> Vec<f32> {
     let a: Vec<f32> = (0..d / 2)
         .map(|i| t * (-10000f32.ln() * i as f32 / (d / 2) as f32).exp())
@@ -82,14 +100,36 @@ impl Model<'_> {
         })?;
         Ok(z)
     }
-    fn apply_control(&self, h: &Tensor, residual: Option<&[f32]>) -> Result<()> {
+    fn apply_control(&self, h: &Tensor, residual: Option<&ControlResidual>) -> Result<()> {
         if let Some(v) = residual {
-            let r = self.from_vec(v, h.h, h.w, h.c)?;
-            self.add(h, &r)?;
+            let (data, n, half) = v.storage();
+            h.require(Precision::F32)?;
+            ensure!(n == h.n(), "control residual shape");
+            let r = self.g.data(data);
+            self.g.run(|cmd| {
+                self.g.encode(
+                    cmd,
+                    if half {
+                        "add_half_inplace"
+                    } else {
+                        "add_inplace"
+                    },
+                    &[h.buffer(), &r],
+                    &[n as u32],
+                    size(n, 1),
+                    256,
+                    false,
+                )
+            })?;
         }
         Ok(())
     }
-    fn cat_control(&self, x: &Tensor, y: &Tensor, residual: Option<&[f32]>) -> Result<Tensor> {
+    fn cat_control(
+        &self,
+        x: &Tensor,
+        y: &Tensor,
+        residual: Option<&ControlResidual>,
+    ) -> Result<Tensor> {
         let Some(v) = residual else {
             return self.cat(x, y);
         };
@@ -99,13 +139,19 @@ impl Model<'_> {
         }
         x.require(Precision::F32)?;
         ensure!(x.h == y.h && x.w == y.w, "control concat");
-        let r = self.from_vec(v, y.h, y.w, y.c)?;
+        let (data, n, half) = v.storage();
+        ensure!(n == y.n(), "control residual shape");
+        let r = self.g.data(data);
         let z = self.g.activation(x.h, x.w, x.c + y.c, Precision::F32)?;
         self.g.run(|cmd| {
             self.g.encode(
                 cmd,
-                "concatenate_half_control",
-                &[x.buffer(), y.buffer(), r.buffer(), z.buffer()],
+                if half {
+                    "concatenate_half_control_half"
+                } else {
+                    "concatenate_half_control"
+                },
+                &[x.buffer(), y.buffer(), &r, z.buffer()],
                 &[(x.h * x.w) as u32, x.c as u32, y.c as u32],
                 size(z.n(), 1),
                 256,
@@ -359,7 +405,7 @@ impl Model<'_> {
         drop(a);
         self.silu(&emb)?;
         let mut h = self.conv(&x, &format!("{p}.input_blocks.0.0"), 1, 1, 1)?;
-        self.apply_control(&h, control.and_then(|c| c[0].as_deref()))?;
+        self.apply_control(&h, control.and_then(|c| c[0].as_ref()))?;
         self.trace(&h, "down0")?;
         if stop == 1 {
             return Ok(h);
@@ -377,7 +423,7 @@ impl Model<'_> {
                 }
             }
 
-            self.apply_control(&h, control.and_then(|c| c[i].as_deref()))?;
+            self.apply_control(&h, control.and_then(|c| c[i].as_ref()))?;
             self.trace(&h, &format!("down{i}"))?;
             if stop == i + 1 {
                 return Ok(h);
@@ -396,7 +442,7 @@ impl Model<'_> {
             h = self.res(h, &emb, &format!("{p}.middle_block.0"))?;
             h = self.spatial(h, &ctx, &format!("{p}.middle_block.1"), 10)?;
             h = self.res(h, &emb, &format!("{p}.middle_block.2"))?;
-            self.apply_control(&h, control.and_then(|c| c[9].as_deref()))?;
+            self.apply_control(&h, control.and_then(|c| c[9].as_ref()))?;
             self.trace(&h, "middle")?;
             if stop == 10 {
                 return Ok(h);
@@ -405,7 +451,7 @@ impl Model<'_> {
         for i in if reuse { 3 } else { 0 }..9 {
             let k = format!("{p}.output_blocks.{i}");
             let saved = skip.pop().context("missing skip")?;
-            let cat = self.cat_control(&h, &saved, control.and_then(|c| c[10 + i].as_deref()))?;
+            let cat = self.cat_control(&h, &saved, control.and_then(|c| c[10 + i].as_ref()))?;
             drop(saved);
             drop(h);
             h = self.res(cat, &emb, &format!("{k}.0"))?;
