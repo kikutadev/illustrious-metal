@@ -11,6 +11,10 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - Publish original artwork only after the owner has explicitly marked that exact image Like in Stock. AI scores, technical success and absence of a rejection are not approval. Keep all other candidates local. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
+## Current pass: native LoRA planning and combined workflow qualification
+
+Separate CPU-only adapter mapping/validation, GPU folding, and file-backed storage; use named merge jobs instead of positional tuples. Preserve target order, per-adapter rounding, and exact output. Qualify standard ComfyUI LoRA Loader with active ControlLoRA against the custom chain, including zero-strength identity. Keep artwork private unless explicitly owner-liked.
+
 ## Current pass: separate Comfy integration from engine internals
 
 Keep the normal Comfy MODEL/CLIP/VAE workflow and standalone CLI functional. Separate checkpoint loading, adapter conversion, control weight sourcing, predictor transport and node registration. Share single/batch render option and output handling; make Rust request validation independent of GPU execution. Preserve wire layout, model weights, sampler behavior and existing workflow names. Gate changes with CPU protocol tests and actual Comfy renders compared to previous results. Keep unreviewed artwork private.
