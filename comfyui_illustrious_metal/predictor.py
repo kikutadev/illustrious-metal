@@ -1,0 +1,116 @@
+"""Native predictor child lifecycle and binary tensor transport."""
+import contextlib
+import json
+import logging
+import os
+import select
+import subprocess
+import tempfile
+
+import numpy as np
+import torch
+import comfy.model_management as model_management
+
+from .control import control_entries
+
+class Predictor:
+    def __init__(self, command):
+        self.command = tuple(command)
+        self.child = None
+
+    @contextlib.contextmanager
+    def session(self):
+        if self.child is not None:
+            raise RuntimeError("Concurrent Illustrious Metal sampling is unsupported")
+        with tempfile.TemporaryFile() as log:
+            self.child = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0)
+            try:
+                if self._read(6) != b"ready\n":
+                    raise RuntimeError("Native predictor startup failed")
+                yield self
+            except (BrokenPipeError, EOFError, RuntimeError) as exc:
+                if self.child.poll() is not None:
+                    log.seek(0)
+                    raise RuntimeError(f"Native predictor failed: {log.read().decode(errors='replace')[-8192:]}") from exc
+                raise
+            finally:
+                child, self.child = self.child, None
+                if child.poll() is None:
+                    try:
+                        child.stdin.close()
+                        child.wait(timeout=3)
+                    except (BrokenPipeError, subprocess.TimeoutExpired):
+                        child.terminate()
+                        try:
+                            child.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            child.kill()
+                            child.wait()
+                child.stdin.close()
+                child.stdout.close()
+                if child.returncode==0:
+                    log.seek(0)
+                    diagnostics=log.read().decode(errors='replace').strip()
+                    if diagnostics:
+                        logging.info("Illustrious Metal predictor: %s",diagnostics[-8192:])
+
+    def _read(self, count):
+        chunks = bytearray(count)
+        view = memoryview(chunks)
+        fd = self.child.stdout.fileno()
+        while view:
+            model_management.throw_exception_if_processing_interrupted()
+            if select.select([fd],[],[],0.25)[0]:
+                n = os.readv(fd,[view[:65536]])
+                if not n:
+                    raise EOFError("Native predictor closed stdout")
+                view=view[n:]
+        return chunks
+
+    def _write(self, data):
+        view = memoryview(data)
+        fd = self.child.stdin.fileno()
+        while view:
+            model_management.throw_exception_if_processing_interrupted()
+            if select.select([],[fd],[],0.25)[1]:
+                view = view[os.write(fd,view[:65536]):]
+
+    def _write_tensor(self, tensor, half=False):
+        # Keep the contiguous CPU array alive during the pipe write. Avoid
+        # copying every large ControlNet residual again via ndarray.tobytes().
+        cpu=tensor.detach().cpu()
+        if half:
+            if cpu.dtype!=torch.float16:
+                raise ValueError("Half control wire requires FP16 input")
+        else:
+            cpu=cpu.float()
+        array=cpu.contiguous().numpy().astype("<f2" if half else "<f4",copy=False)
+        self._write(memoryview(array).cast("B"))
+
+    def evaluate(self, x, t, context, adm, control=None):
+        child = self.child
+        if child is None:
+            raise RuntimeError("Native predictor must run within a sampling session")
+        b,c,h,w = x.shape
+        header = dict(batch=b,width=w,height=h,tokens=context.shape[1],timestep=float(t))
+        entries=control_entries(control,b,h,w)
+        mask=sum(1<<i for i,value in enumerate(entries) if value is not None)
+        half_mask=sum(1<<i for i,value in enumerate(entries)
+                      if value is not None and value.dtype==torch.float16)
+        if mask:
+            header["control"]=mask
+        if half_mask:
+            header["control_half"]=half_mask
+        self._write(json.dumps(header).encode()+b"\n")
+        for a in (x.permute(0,2,3,1),context,adm):
+            self._write_tensor(a)
+        for i,value in enumerate(entries):
+            if value is not None:
+                self._write_tensor(value.permute(0,2,3,1),bool(half_mask & (1<<i)))
+        data = self._read(b*h*w*4*4)
+        if len(data) != b*h*w*4*4:
+            raise EOFError("Incomplete native epsilon response")
+        result = np.frombuffer(data,dtype="<f4").reshape(b,h,w,4).transpose(0,3,1,2)
+        if not np.isfinite(result).all():
+            raise RuntimeError("Nonfinite native epsilon response")
+        return torch.from_numpy(np.ascontiguousarray(result)).to(x.device)

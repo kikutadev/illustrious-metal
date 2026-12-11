@@ -1,5 +1,4 @@
 """Protocol and lifecycle tests using a CPU-only stand-in for the predictor."""
-import importlib.util
 from pathlib import Path
 import sys
 import types
@@ -14,10 +13,11 @@ comfy = types.ModuleType("comfy")
 management = types.ModuleType("comfy.model_management")
 management.throw_exception_if_processing_interrupted = lambda: None
 comfy.model_management = management
-spec = importlib.util.spec_from_file_location("native_model", ROOT / "native_model.py")
-native = importlib.util.module_from_spec(spec)
-with patch.dict(sys.modules,{"comfy":comfy,"comfy.model_management":management}):
-    spec.loader.exec_module(native)
+package = types.ModuleType("illustrious_native_test")
+package.__path__ = [str(ROOT)]
+with patch.dict(sys.modules, {"comfy":comfy, "comfy.model_management":management,
+                               package.__name__:package}):
+    from illustrious_native_test import adapters, control as controls_module, native_diffusion, predictor as transport, native_model
 
 ECHO = """
 import json,sys
@@ -31,8 +31,49 @@ while line:=r.readline():
 """
 
 class NativeModelTests(unittest.TestCase):
+    def test_model_session_rejects_reentry_and_recovers_after_error(self):
+        class Patcher:
+            def __init__(self):
+                self.model=types.SimpleNamespace(diffusion_model=object())
+                self.wrappers={}
+            def clone(self):
+                return Patcher()
+            def add_wrapper_with_key(self,kind,key,fn):
+                self.wrappers[kind]=fn
+            def get_attachment(self,key):
+                return None
+        kinds=types.SimpleNamespace(OUTER_SAMPLE="outer",DIFFUSION_MODEL="diffusion")
+        with patch.dict(sys.modules,{"comfy.patcher_extension":types.SimpleNamespace(WrappersMP=kinds)}), patch.object(native_model,"_check_model"):
+            model=native_model.wrap_model(Patcher(),"checkpoint",[sys.executable,"-c",ECHO])
+        outer=model.wrappers["outer"]
+        diffusion=model.wrappers["diffusion"]
+        x=torch.ones(3,4,8,8)
+        ctx=torch.ones(3,77,2048)
+        adm=torch.ones(3,2816)
+        times=torch.tensor([999.,999.,250.])
+        class Executor:
+            class_obj=types.SimpleNamespace(model_patcher=model,conds={})
+            def __call__(self,*args,**kwargs):
+                return diffusion(None,x,times,ctx,adm)
+        executor=Executor()
+        with patch.object(native_model,"_check_model"):
+            with self.assertRaisesRegex(RuntimeError,"active sampling session"):
+                diffusion(None,x,times,ctx,adm)
+            class Failing(Executor):
+                def __call__(self,*args,**kwargs):
+                    with self_test.assertRaisesRegex(RuntimeError,"Concurrent"):
+                        outer(executor)
+                    raise RuntimeError("interrupted test")
+            self_test=self
+            with self.assertRaisesRegex(RuntimeError,"interrupted test"):
+                outer(Failing())
+            for _ in range(2):
+                self.assertTrue(torch.equal(outer(executor),x))
+            with self.assertRaisesRegex(RuntimeError,"active sampling session"):
+                diffusion(None,x,times,ctx,adm)
+
     def test_protocol_bchw_roundtrip_and_repeated_session(self):
-        predictor = native.Predictor([sys.executable,"-c",ECHO])
+        predictor = transport.Predictor([sys.executable,"-c",ECHO])
         x=torch.arange(2*4*32*36,dtype=torch.float32).reshape(2,4,32,36)/100
         c=torch.ones((2,77,2048))
         y=torch.zeros((2,2816))
@@ -49,7 +90,7 @@ class NativeModelTests(unittest.TestCase):
 
     def test_fp16_control_wire_exact_and_float_preserved(self):
         import json
-        predictor=native.Predictor([])
+        predictor=transport.Predictor([])
         predictor.child=object()
         writes=[]
         predictor._write=lambda data:writes.append(bytes(data))
@@ -74,12 +115,12 @@ class NativeModelTests(unittest.TestCase):
         control=types.SimpleNamespace(previous_controlnet=ControlLora())
         model=types.SimpleNamespace()
         with patch.dict(sys.modules,{"comfy.controlnet":types.SimpleNamespace(ControlLora=ControlLora)}):
-            controls=native.check_control_models({"positive":[{"control":control}],"negative":[{"control":control}]},True)
+            controls=controls_module.check_control_models({"positive":[{"control":control}],"negative":[{"control":control}]},True)
             self.assertEqual(controls,[control.previous_controlnet])
-            self.assertEqual(native.check_control_models({"positive":[{"control":control}]},False),[])
+            self.assertEqual(controls_module.check_control_models({"positive":[{"control":control}]},False),[])
             command=["binary","--lora-scale","0.5"]
             with self.assertRaisesRegex(RuntimeError,"interrupt"):
-                with native.control_overlay_command(command,model,controls) as effective:
+                with controls_module.control_overlay_command(command,model,controls) as effective:
                     self.assertEqual(effective[-2],"--control-overlay")
                     path=Path(effective[-1])
                     self.assertEqual(str(path),model.native_control_overlay)
@@ -87,7 +128,7 @@ class NativeModelTests(unittest.TestCase):
                     raise RuntimeError("interrupt")
             self.assertFalse(path.exists())
             self.assertFalse(hasattr(model,"native_control_overlay"))
-            with native.control_overlay_command(["binary","--lora-scale","0"],model,controls) as effective:
+            with controls_module.control_overlay_command(["binary","--lora-scale","0"],model,controls) as effective:
                 self.assertEqual(effective,["binary","--lora-scale","0"])
 
     def test_control_entries_pop_order_broadcast_and_validation(self):
@@ -95,20 +136,20 @@ class NativeModelTests(unittest.TestCase):
         middle=torch.full((2,1280,4,6),2.)
         up=torch.full((1,1280,1,1),3.)
         control={"input":[None,down],"middle":[middle],"output":[up]}
-        entries=native.control_entries(control,2,16,24)
+        entries=controls_module.control_entries(control,2,16,24)
         self.assertEqual(tuple(entries[0].shape),(2,320,16,24))
         self.assertIsNone(entries[1])
         self.assertTrue(torch.equal(entries[9],middle))
         self.assertEqual(tuple(entries[10].shape),(2,1280,4,6))
         self.assertTrue(torch.all(entries[10]==3))
         self.assertEqual(len(control["input"]),2)
-        t2i=native.control_entries({"input":[None]*9+[down]},2,16,24)
+        t2i=controls_module.control_entries({"input":[None]*9+[down]},2,16,24)
         self.assertTrue(torch.equal(t2i[0],entries[0]))
         for bad in ({"output":[torch.zeros(1,320,4,6)]},
                     {"input":[down]+[None]*9},{"middle":[torch.zeros(3,1280,4,6)]},
                     {"other":[]},{"input":[torch.zeros(1,320,15,24)]}):
             with self.assertRaises(ValueError):
-                native.control_entries(bad,2,16,24)
+                controls_module.control_entries(bad,2,16,24)
 
     def test_clip_lora_chain_zero_independent_strength_and_missing_target(self):
         class Clip:
@@ -127,21 +168,21 @@ class NativeModelTests(unittest.TestCase):
         comfy.utils=types.SimpleNamespace(load_torch_file=lambda *a,**k:tensors)
         with patch.dict(sys.modules,{"comfy":comfy}):
             original=Clip()
-            result=native.apply_clip_loras(original,[("first",.4,0),("second",.5,.25),("third",.7)])
+            result=adapters.apply_clip_loras(original,[("first",.4,0),("second",.5,.25),("third",.7)])
             self.assertEqual(original.applied,())
             self.assertEqual([s for _,s in result.applied],[.25,.7])
             with self.assertRaisesRegex(ValueError,"finite"):
-                native.apply_clip_loras(original,[("bad",.5,float("nan"))])
+                adapters.apply_clip_loras(original,[("bad",.5,float("nan"))])
             comfy.lora.model_lora_keys_clip=lambda *a:{}
             with self.assertRaisesRegex(ValueError,"Unsupported CLIP"):
-                native.apply_clip_loras(original,[("bad",.5,.25)])
+                adapters.apply_clip_loras(original,[("bad",.5,.25)])
 
     def test_control_lora_memory_reservation_is_scoped(self):
         class Control:
             def inference_memory_requirements(self,dtype):return 12
         c=Control()
         with self.assertRaisesRegex(RuntimeError,"interrupt"):
-            with native.reserve_control_lora_memory([c],123):
+            with controls_module.reserve_control_lora_memory([c],123):
                 self.assertEqual(c.inference_memory_requirements(torch.float16),135)
                 raise RuntimeError("interrupt")
         self.assertEqual(c.inference_memory_requirements(torch.float16),12)
@@ -164,12 +205,12 @@ class NativeModelTests(unittest.TestCase):
                 "model.diffusion_model.output_blocks.0.0.weight":torch.ones(1),
                 "conditioner.test":torch.ones(1),
             },str(path))
-            model=types.SimpleNamespace(diffusion_model=native.NativeDiffusion(),native_checkpoint=str(path),get_dtype=lambda:torch.float16)
+            model=types.SimpleNamespace(diffusion_model=native_diffusion.NativeDiffusion(),native_checkpoint=str(path),get_dtype=lambda:torch.float16)
             ordinary=types.SimpleNamespace(diffusion_model=torch.nn.Linear(1,1))
             with patch.dict(sys.modules,{"comfy.controlnet":controlmod}), patch.object(management,"get_torch_device",lambda:torch.device("cpu"),create=True):
-                native.install_control_lora_source()
+                controls_module.install_control_lora_source()
                 hook=ControlLora.pre_run
-                native.install_control_lora_source()
+                controls_module.install_control_lora_source()
                 self.assertIs(ControlLora.pre_run,hook)
                 c=ControlLora()
                 c.pre_run(model,lambda x:x)
@@ -191,12 +232,12 @@ class NativeModelTests(unittest.TestCase):
         comfy.lora=stub
         try:
             with patch.dict(sys.modules,{"comfy":comfy}):
-                native.install_native_lora_keys()
+                adapters.install_native_lora_keys()
                 hook=stub.model_lora_keys_unet
-                native.install_native_lora_keys()
+                adapters.install_native_lora_keys()
                 self.assertIs(hook,stub.model_lora_keys_unet)
                 key="diffusion_model.input_blocks.0.0.weight"
-                model=types.SimpleNamespace(diffusion_model=native.NativeDiffusion(),native_weight_shapes={key:(2,3,1,1)})
+                model=types.SimpleNamespace(diffusion_model=native_diffusion.NativeDiffusion(),native_weight_shapes={key:(2,3,1,1)})
                 result=hook(model,{"existing":"existing.weight"})
                 self.assertEqual(result["lora_unet_input_blocks_0_0"],key)
                 self.assertEqual(result["diffusion_model.input_blocks.0.0"],key)
@@ -217,20 +258,20 @@ class NativeModelTests(unittest.TestCase):
         p=LoRAAdapter((up,down,2,None,None,None))
         shapes={key:(2,3,1,1)}
         with patch.dict(sys.modules,{"comfy.weight_adapter.lora":types.SimpleNamespace(LoRAAdapter=LoRAAdapter)}):
-            accepted,tensors=native.collect_native_lora({key:p,"clip.weight":object()},shapes,-.5,1)
+            accepted,tensors=adapters.collect_native_lora({key:p,"clip.weight":object()},shapes,-.5,1)
             self.assertEqual(accepted,[key])
             self.assertEqual(len(tensors),3)
-            self.assertEqual(native.collect_native_lora({key:p},shapes,0,1),([key],{}))
+            self.assertEqual(adapters.collect_native_lora({key:p},shapes,0,1),([key],{}))
             for bad in (object(),LoRAAdapter((up,down,2,None,torch.ones(1),None)),LoRAAdapter((up,down[:,:,:,:0],2,None,None,None))):
                 with self.assertRaises(ValueError):
-                    native.collect_native_lora({key:bad},shapes,.5,1)
+                    adapters.collect_native_lora({key:bad},shapes,.5,1)
             with self.assertRaises(ValueError):
-                native.collect_native_lora({key:p},shapes,float("nan"),1)
+                adapters.collect_native_lora({key:p},shapes,float("nan"),1)
             with self.assertRaises(ValueError):
-                native.collect_native_lora({key:p},shapes,.5,.9)
+                adapters.collect_native_lora({key:p},shapes,.5,.9)
         first=types.SimpleNamespace(get_attachment=lambda key:((-.5,tensors),))
         second=types.SimpleNamespace(get_attachment=lambda key:())
-        with native.patched_command(["engine","unet-server","checkpoint"],first) as cmd:
+        with adapters.patched_command(["engine","unet-server","checkpoint"],first) as cmd:
             path=Path(cmd[4])
             self.assertTrue(path.is_file())
             self.assertEqual(cmd[5:],["--lora-scale","-0.5","--lora-clip-scale","0"])
@@ -238,16 +279,16 @@ class NativeModelTests(unittest.TestCase):
             self.assertEqual(set(stored),set(tensors))
             self.assertTrue(all(torch.equal(stored[k],v) for k,v in tensors.items()))
         self.assertFalse(path.exists())
-        with native.patched_command(["engine"],second) as cmd:
+        with adapters.patched_command(["engine"],second) as cmd:
             self.assertEqual(cmd,["engine"])
 
     def test_child_failure_and_interruption_cleanup(self):
-        predictor=native.Predictor([sys.executable,"-c","import sys;print('startup error',file=sys.stderr);sys.exit(2)"])
+        predictor=transport.Predictor([sys.executable,"-c","import sys;print('startup error',file=sys.stderr);sys.exit(2)"])
         with self.assertRaises((RuntimeError,EOFError)):
             with predictor.session():
                 pass
         self.assertIsNone(predictor.child)
-        predictor=native.Predictor([sys.executable,"-c",ECHO])
+        predictor=transport.Predictor([sys.executable,"-c",ECHO])
         with predictor.session():
             child=predictor.child
             with patch.object(management,"throw_exception_if_processing_interrupted",side_effect=ValueError("cancel")):

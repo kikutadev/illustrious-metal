@@ -4,7 +4,7 @@ The custom nodes invoke the standalone Rust/Metal renderer. Standalone native no
 
 ## Install
 
-1. On Apple Silicon, build this repository with `cargo build --release --locked` and run `bash scripts/fetch-tokenizer.sh`.
+1. On Apple Silicon, build this repository with `cargo build --release --locked`. Run `bash scripts/fetch-tokenizer.sh` if using standalone Generate/Edit/Sample nodes; standard KSampler with ComfyUI CLIP does not need this tokenizer.
 2. Install [ComfyUI](https://github.com/Comfy-Org/ComfyUI) normally. From the Illustrious Metal repository root, link the node package to your existing ComfyUI installation:
 
    ```sh

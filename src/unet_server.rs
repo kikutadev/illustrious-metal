@@ -6,14 +6,27 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use std::io::{self, BufRead, Read, Write};
 
+#[derive(serde::Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
 struct Request {
     batch: usize,
     width: usize,
     height: usize,
     tokens: usize,
     timestep: f32,
+    #[serde(default)]
+    control: usize,
+    #[serde(default)]
+    control_half: usize,
 }
 impl Request {
+    fn parse(line: &[u8]) -> Result<Self> {
+        ensure!(line.last() == Some(&b'\n'), "invalid predictor header");
+        let request: Self = serde_json::from_slice(line)?;
+        request.validate()?;
+        Ok(request)
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             (1..=2).contains(&self.batch)
@@ -27,6 +40,11 @@ impl Request {
                 && self.timestep.is_finite()
                 && (0.0..=999.0).contains(&self.timestep),
             "invalid SDXL context/timestep"
+        );
+        ensure!(self.control < (1 << 19), "invalid control residual mask");
+        ensure!(
+            self.control_half & !self.control == 0,
+            "invalid control half mask"
         );
         Ok(())
     }
@@ -83,6 +101,61 @@ fn control_shape(req: &Request, index: usize) -> (usize, usize, usize) {
     };
     (req.height * req.batch / scale, req.width / scale, channels)
 }
+struct Frame {
+    request: Request,
+    latent: Vec<f32>,
+    context: Vec<f32>,
+    adm: Vec<f32>,
+    control: ControlResiduals,
+    control_wire_bytes: u64,
+    control_f32_bytes: u64,
+}
+
+impl Frame {
+    fn read(input: &mut impl BufRead) -> Result<Option<Self>> {
+        let mut line = Vec::new();
+        if input.by_ref().take(4096).read_until(b'\n', &mut line)? == 0 {
+            return Ok(None);
+        }
+        let req = Request::parse(&line)?;
+        let n = req.batch * req.width * req.height * 4;
+        let latent = read_f32(input, n)?;
+        let context = read_f32(input, req.batch * req.tokens * 2048)?;
+        let adm = read_f32(input, req.batch * 2816)?;
+        let mut control_wire_bytes = 0;
+        let mut control_f32_bytes = 0;
+        let mut control: ControlResiduals = std::array::from_fn(|_| None);
+        for (i, entry) in control.iter_mut().enumerate() {
+            if req.control & (1 << i) == 0 {
+                continue;
+            }
+            let (h, w, c) = control_shape(&req, i);
+            let count = h * w * c;
+            let half = req.control_half & (1 << i) != 0;
+            let residual = if half {
+                read_f16(input, count)?
+            } else {
+                read_f32(input, count)?
+            };
+            control_wire_bytes += (count * if half { 2 } else { 4 }) as u64;
+            control_f32_bytes += (count * 4) as u64;
+            // Exact zero strength follows the ordinary predictor path.
+            if residual.iter().any(|&v| v != 0.) {
+                *entry = Some(residual);
+            }
+        }
+        Ok(Some(Self {
+            request: req,
+            latent,
+            context,
+            adm,
+            control,
+            control_wire_bytes,
+            control_f32_bytes,
+        }))
+    }
+}
+
 // Small exact-match LRU. Slot identity is assigned only after comparison,
 // never inferred from a potentially colliding hash or a reshaped batch.
 struct ContextSlots {
@@ -180,66 +253,19 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let mut context_misses = 0u64;
     let mut control_wire_bytes = 0u64;
     let mut control_f32_bytes = 0u64;
-    loop {
-        let mut line = Vec::new();
-        if input.by_ref().take(4096).read_until(b'\n', &mut line)? == 0 {
-            break;
-        }
-        ensure!(line.last() == Some(&b'\n'), "invalid predictor header");
-        let v: serde_json::Value = serde_json::from_slice(&line)?;
-        ensure!(
-            v.as_object().is_some_and(|o| o.len() == 5
-                || (o.len() == 6 && o.contains_key("control"))
-                || (o.len() == 7 && o.contains_key("control") && o.contains_key("control_half"))),
-            "predictor header fields"
-        );
-        let int = |k: &str| -> Result<usize> {
-            Ok(usize::try_from(
-                v[k].as_u64().context("predictor integer field")?,
-            )?)
-        };
-        let req = Request {
-            batch: int("batch")?,
-            width: int("width")?,
-            height: int("height")?,
-            tokens: int("tokens")?,
-            timestep: v["timestep"].as_f64().context("predictor timestep")? as f32,
-        };
-        req.validate()?;
-        let n = req.batch * req.width * req.height * 4;
-        let x = read_f32(&mut input, n)?;
-        let context = read_f32(&mut input, req.batch * req.tokens * 2048)?;
-        let adm = read_f32(&mut input, req.batch * 2816)?;
-        let mask = if v.get("control").is_some() {
-            int("control")?
-        } else {
-            0
-        };
-        ensure!(mask < (1 << 19), "invalid control residual mask");
-        let half_mask = if v.get("control_half").is_some() {
-            int("control_half")?
-        } else {
-            0
-        };
-        ensure!(half_mask & !mask == 0, "invalid control half mask");
-        let mut control: ControlResiduals = std::array::from_fn(|_| None);
-        for (i, entry) in control.iter_mut().enumerate() {
-            if mask & (1 << i) != 0 {
-                let (h, w, c) = control_shape(&req, i);
-                let residual = if half_mask & (1 << i) != 0 {
-                    read_f16(&mut input, h * w * c)?
-                } else {
-                    read_f32(&mut input, h * w * c)?
-                };
-                control_wire_bytes +=
-                    (h * w * c * if half_mask & (1 << i) != 0 { 2 } else { 4 }) as u64;
-                control_f32_bytes += (h * w * c * 4) as u64;
-                // Exact zero strength must follow the ordinary predictor path.
-                if residual.iter().any(|&v| v != 0.) {
-                    *entry = Some(residual);
-                }
-            }
-        }
+    while let Some(frame) = Frame::read(&mut input)? {
+        let Frame {
+            request: req,
+            latent: x,
+            context,
+            adm,
+            control,
+            control_wire_bytes: wire,
+            control_f32_bytes: expanded,
+        } = frame;
+        control_wire_bytes += wire;
+        control_f32_bytes += expanded;
+        let n = x.len();
         let (slot, hit) = contexts.select(req.batch, &context);
         if hit {
             context_hits += 1;
@@ -263,7 +289,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
                 &adm,
                 req.timestep,
                 req.batch,
-                (mask != 0).then_some(&control),
+                (req.control != 0).then_some(&control),
             )?;
             let result = model.g.read_tensor(&y)?;
             model.weights.finish_step()?;
@@ -316,6 +342,49 @@ mod tests {
         assert!(read_f16(&mut &[0][..], 1).is_err());
     }
     #[test]
+    fn frame_reads_mixed_control_and_zero_elision() -> Result<()> {
+        let header = b"{\"batch\":1,\"width\":8,\"height\":8,\"tokens\":1,\"timestep\":5,\"control\":513,\"control_half\":1}\n";
+        let mut wire = header.to_vec();
+        wire.extend(vec![0u8; (8 * 8 * 4 + 2048 + 2816) * 4]);
+        for _ in 0..8 * 8 * 320 {
+            wire.extend_from_slice(&0x3c00u16.to_le_bytes());
+        }
+        wire.extend(vec![0u8; 2 * 2 * 1280 * 4]);
+        let mut input = io::Cursor::new(&wire);
+        let frame = Frame::read(&mut input)?.unwrap();
+        assert_eq!(frame.latent.len(), 256);
+        assert_eq!(frame.context.len(), 2048);
+        assert_eq!(frame.adm.len(), 2816);
+        assert!(frame.control[0].as_ref().unwrap().iter().all(|v| *v == 1.));
+        assert!(frame.control[9].is_none());
+        assert_eq!(frame.control_wire_bytes, 8 * 8 * 320 * 2 + 2 * 2 * 1280 * 4);
+        assert_eq!(frame.control_f32_bytes, (8 * 8 * 320 + 2 * 2 * 1280) * 4);
+        assert!(Frame::read(&mut input)?.is_none());
+        assert!(Frame::read(&mut io::Cursor::new(&wire[..wire.len() - 1])).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn strict_header_before_tensor_reads() {
+        let valid = b"{\"batch\":1,\"width\":8,\"height\":8,\"tokens\":77,\"timestep\":999,\"control\":1,\"control_half\":1}\n";
+        let req = Request::parse(valid).unwrap();
+        assert_eq!((req.control, req.control_half), (1, 1));
+        for extra in [
+            r#","control":524288"#,
+            r#","control_half":1"#,
+            r#","width":8"#,
+            r#","unrecognized":0"#,
+            r#","control":null"#,
+            r#","control":1.5"#,
+        ] {
+            let header =
+                format!(r#"{{"batch":1,"width":8,"height":8,"tokens":77,"timestep":999{extra}}}"#)
+                    + "\n";
+            assert!(Request::parse(header.as_bytes()).is_err(), "{header}");
+        }
+        assert!(Request::parse(&valid[..valid.len() - 1]).is_err());
+    }
+    #[test]
     fn protocol_validation() {
         let mut r = Request {
             batch: 2,
@@ -323,6 +392,8 @@ mod tests {
             height: 144,
             tokens: 77,
             timestep: 999.,
+            control: 0,
+            control_half: 0,
         };
         assert!(r.validate().is_ok());
         r.width = 8;

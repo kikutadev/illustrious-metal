@@ -1,5 +1,5 @@
 """Bridge tests using lightweight ComfyUI stubs; no GPU or checkpoint required."""
-import importlib.util
+import importlib
 import json
 from pathlib import Path
 import sys
@@ -30,11 +30,13 @@ class BridgeTests(unittest.TestCase):
         utils.ProgressBar = lambda steps: types.SimpleNamespace(update_absolute=lambda value, total: None)
         torch = types.ModuleType("torch")
         torch.from_numpy = lambda array: types.SimpleNamespace(unsqueeze=lambda axis: np.expand_dims(array, axis))
-        spec = importlib.util.spec_from_file_location("illustrious_bridge", ROOT / "__init__.py")
-        cls.bridge = importlib.util.module_from_spec(spec)
+        package = types.ModuleType("illustrious_bridge_test")
+        package.__path__ = [str(ROOT)]
         with patch.dict(sys.modules, {"folder_paths": folder_paths, "comfy": comfy,
-                                      "comfy.model_management": management, "comfy.utils": utils, "torch": torch}):
-            spec.loader.exec_module(cls.bridge)
+                                      "comfy.model_management": management, "comfy.utils": utils, "torch": torch,
+                                      package.__name__: package}):
+            cls.bridge = importlib.import_module(package.__name__+".nodes")
+            cls.client = cls.bridge.render_client
 
     def test_lora_chain_and_checkpoint_filter(self):
         lora = self.bridge.IllustriousMetalLoRA()
@@ -49,18 +51,29 @@ class BridgeTests(unittest.TestCase):
         first, = node.append("a.safetensors", 0.5, strength_clip=0.0)
         second, = node.append("b.safetensors", 0.0, previous=first, strength_clip=-0.25)
         self.assertEqual(second, (("/loras/a.safetensors",0.5,0.0),("/loras/b.safetensors",0.0,-0.25)))
-        cmd = self.bridge._command("/bin/engine","tok","model","profile","out",256,256,42,2,5,"euler","normal",second)
+        cmd = self.client._command("/bin/engine","tok","model","profile","out",256,256,42,2,5,"euler","normal",second)
         self.assertEqual(cmd[-12:], ["--lora","/loras/a.safetensors","--lora-scale","0.5","--lora-clip-scale","0.0","--lora","/loras/b.safetensors","--lora-scale","0.0","--lora-clip-scale","-0.25"])
 
     def test_predictor_resident_memory_budget(self):
-        with patch.object(self.bridge, "_engine", return_value=(Path("/bin/engine"),Path("/tokenizer"))):
-            self.assertEqual(self.bridge._predictor_command("model",None),["/bin/engine","unet-server","model"])
-            cmd=self.bridge._predictor_command("model",(("adapter",.5,0),),resident_mib=6144)
+        with patch.object(self.client, "_binary", return_value=Path("/bin/engine")):
+            self.assertEqual(self.client._predictor_command("model",None),["/bin/engine","unet-server","model"])
+            cmd=self.client._predictor_command("model",(("adapter",.5,0),),resident_mib=6144)
             self.assertEqual(cmd[3:9],["--resident-mib","6144","--kv-contexts","2","--weight-read-threads","2"])
             self.assertEqual(cmd[-6:],["--lora","adapter","--lora-scale","0.5","--lora-clip-scale","0"])
             for budget in [-1,8193,1.5]:
                 with self.assertRaises(ValueError):
-                    self.bridge._predictor_command("model",None,resident_mib=budget)
+                    self.client._predictor_command("model",None,resident_mib=budget)
+
+    def test_native_predictor_needs_no_external_tokenizer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            engine=root/"engine"
+            engine.write_text("#!/bin/sh\n")
+            engine.chmod(0o755)
+            with patch.dict(self.client.os.environ, {"ILLUSTRIOUS_METAL_BIN":str(engine),"ILLUSTRIOUS_METAL_TOKENIZER":str(root/"absent")}):
+                self.assertEqual(self.client._predictor_command("model",None),[str(engine.resolve()),"unet-server","model"])
+                with self.assertRaisesRegex(RuntimeError,"fetch-tokenizer"):
+                    self.client._engine()
 
     def test_image_contract_and_command(self):
         calls = []
@@ -71,7 +84,7 @@ class BridgeTests(unittest.TestCase):
             prefix = Path(cmd[6])
             Image.new("RGB", (256, 256), (255, 128, 0)).save(prefix.with_suffix(".png"))
             prefix.with_suffix(".json").write_text('{"steps": 2}')
-        with patch.object(self.bridge, "_engine", return_value=(Path("/bin/engine"), Path("/tokenizer"))), patch.object(self.bridge, "_run", side_effect=fake_run):
+        with patch.object(self.client, "_engine", return_value=(Path("/bin/engine"), Path("/tokenizer"))), patch.object(self.client, "_run", side_effect=fake_run):
             arr, metrics = self.bridge.IllustriousMetalGenerate().generate(
                 "model.safetensors", "--literal prompt", "negative", 256, 256, 9, 2, 4,
                 "euler", "normal", (("/loras/detail.safetensors", 0.5),))
@@ -86,14 +99,14 @@ class BridgeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "render.log"
             with self.assertRaisesRegex(RuntimeError, "test engine error"):
-                self.bridge._run([sys.executable, "-c", "import sys; print('test engine error'); sys.exit(2)"], log)
+                self.client._run([sys.executable, "-c", "import sys; print('test engine error'); sys.exit(2)"], log)
 
     def test_progress_and_changed_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "render.log"
             seen = []
-            with patch.object(self.bridge, "ProgressBar", lambda total: types.SimpleNamespace(update_absolute=lambda value, total: seen.append((value, total)))):
-                self.bridge._run([sys.executable, "-c", "print('step 1/2 0.1s'); print('step 2/2 0.1s')"], log, 2)
+            with patch.object(self.client, "ProgressBar", lambda total: types.SimpleNamespace(update_absolute=lambda value, total: seen.append((value, total)))):
+                self.client._run([sys.executable, "-c", "print('step 1/2 0.1s'); print('step 2/2 0.1s')"], log, 2)
             self.assertEqual(seen, [(1, 2), (2, 2)])
             before = self.bridge._signature(log)
             log.write_text("changed")
@@ -122,7 +135,7 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual(im.getpixel((0,0)), 0)
             self.assertEqual(cmd[cmd.index("--strength")+1], "0.5")
             prefix.with_suffix(".json").write_text('{"steps": 2}')
-        with patch.object(self.bridge, "_engine", return_value=(Path("/bin/engine"), Path("/tokenizer"))), patch.object(self.bridge, "_run", side_effect=fake_run):
+        with patch.object(self.client, "_engine", return_value=(Path("/bin/engine"), Path("/tokenizer"))), patch.object(self.client, "_run", side_effect=fake_run):
             arr,_ = self.bridge.IllustriousMetalEdit().edit("model.safetensors","p","n",image,0.5,9,2,4,"euler","normal",mask=mask)
         self.assertEqual(arr.shape, (1,256,288,3))
         with self.assertRaisesRegex(ValueError,"one RGB"):
@@ -166,7 +179,7 @@ class BridgeTests(unittest.TestCase):
             Image.new("RGB",(256,256)).save(prefix.with_suffix(".png"))
             prefix.with_suffix(".json").write_text('{"steps":2}')
             raw.astype("<f4").tofile(prefix.with_name(prefix.name+"-latent.f32"))
-        with patch.object(self.bridge,"_engine",return_value=(Path("/bin/engine"),Path("/tokenizer"))), patch.object(self.bridge,"_run",side_effect=fake_run), patch.object(self.bridge.torch,"from_numpy",side_effect=lambda x: x if x.ndim==4 else types.SimpleNamespace(unsqueeze=lambda axis:np.expand_dims(x,axis))):
+        with patch.object(self.client,"_engine",return_value=(Path("/bin/engine"),Path("/tokenizer"))), patch.object(self.client,"_run",side_effect=fake_run), patch.object(self.client.torch,"from_numpy",side_effect=lambda x: x if x.ndim==4 else types.SimpleNamespace(unsqueeze=lambda axis:np.expand_dims(x,axis))):
             image, metrics, latent=self.bridge.IllustriousMetalGenerate().generate("m","p","n",256,256,42,2,5,"euler","normal",return_latent=True)
         np.testing.assert_array_equal(latent["samples"],raw.transpose(2,0,1)[None]/np.float32(0.13025))
 
@@ -211,7 +224,7 @@ class BridgeTests(unittest.TestCase):
             prefix=Path(cmd[6])
             prefix.with_suffix(".json").write_text('{"latent_only":true}')
             raw.astype("<f4").tofile(prefix.with_name(prefix.name+"-latent.f32"))
-        with patch.object(self.bridge,"_engine",return_value=(Path("/bin/engine"),Path("/tokenizer"))), patch.object(self.bridge,"_run",side_effect=fake_run), patch.object(self.bridge.torch,"from_numpy",side_effect=lambda x:x):
+        with patch.object(self.client,"_engine",return_value=(Path("/bin/engine"),Path("/tokenizer"))), patch.object(self.client,"_run",side_effect=fake_run), patch.object(self.client.torch,"from_numpy",side_effect=lambda x:x):
             latent,metrics=self.bridge.IllustriousMetalLatent().sample("m","p","n",42,2,5,"euler","normal",{"samples":Tensor(np.zeros((1,4,32,32),np.float32))})
         self.assertTrue(json.loads(metrics)["latent_only"])
         np.testing.assert_array_equal(latent["samples"],raw.transpose(2,0,1)[None]/np.float32(0.13025))
@@ -230,8 +243,8 @@ class BridgeTests(unittest.TestCase):
                 Image.new("RGB",(256,256),(i,0,0)).save(prefix.with_suffix(".png"))
                 prefix.with_suffix(".json").write_text(json.dumps({"seed":job["seed"]}))
                 noise[i].astype("<f4").tofile(prefix.with_name(prefix.name+"-latent.f32"))
-        with patch.object(self.bridge,"_engine",return_value=(Path("/bin/engine"),Path("/tokenizer"))), patch.object(self.bridge,"_run",side_effect=fake_run), patch.object(self.bridge.torch,"from_numpy",side_effect=lambda x:x):
-            images,metrics,latent=self.bridge._batch_generate("m","p","n",256,256,42,2,5,"euler","normal",None,2,noise,None)
+        with patch.object(self.client,"_engine",return_value=(Path("/bin/engine"),Path("/tokenizer"))), patch.object(self.client,"_run",side_effect=fake_run), patch.object(self.client.torch,"from_numpy",side_effect=lambda x:x):
+            images,metrics,latent=self.client._batch_generate("m","p","n",256,256,42,2,5,"euler","normal",None,2,noise,None)
         self.assertEqual(images.shape,(2,256,256,3))
         self.assertEqual([r["seed"] for r in json.loads(metrics)],[42,43])
         np.testing.assert_array_equal(latent["samples"],noise.transpose(0,3,1,2)/np.float32(0.13025))
