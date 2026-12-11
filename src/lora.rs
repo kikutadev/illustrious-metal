@@ -97,6 +97,23 @@ fn alias(key: &str) -> Option<String> {
     };
     Some(format!("lora_unet_{base}_{t}"))
 }
+// Map dotted PEFT/Diffusers names to the existing checkpoint alias table.
+// Only embedded alpha is available in a single safetensors adapter.
+fn adapter_alias(stem: &str) -> String {
+    let stem = stem.strip_prefix("base_model.model.").unwrap_or(stem);
+    for (prefix, kohya) in [
+        ("unet.", "lora_unet_"),
+        ("text_encoder.", "lora_te1_"),
+        ("text_encoder_2.", "lora_te2_"),
+        ("diffusion_model.", "lora_unet_"),
+    ] {
+        if let Some(rest) = stem.strip_prefix(prefix) {
+            let rest = rest.strip_prefix("base_model.model.").unwrap_or(rest);
+            return format!("{kohya}{}", rest.replace('.', "_"));
+        }
+    }
+    stem.to_string()
+}
 fn scale(t: TensorView) -> Result<f32> {
     ensure!(
         t.shape().iter().product::<usize>() == 1,
@@ -214,18 +231,25 @@ fn adapter_jobs<'a, 'b>(
     let mut used = std::collections::HashSet::new();
     let mut destinations = std::collections::HashSet::new();
     for k in ad.names() {
-        let Some(n) = k.strip_suffix(".lora_down.weight") else {
+        let Some((n, up_suffix)) = [
+            (".lora_down.weight", ".lora_up.weight"),
+            (".lora_A.weight", ".lora_B.weight"),
+            (".lora_A.default.weight", ".lora_B.default.weight"),
+        ]
+        .into_iter()
+        .find_map(|(down, up)| k.strip_suffix(down).map(|n| (n, up))) else {
             continue;
         };
+        let name = adapter_alias(n);
         let (target, slice) = *aliases
-            .get(n)
+            .get(&name)
             .with_context(|| format!("unmapped LoRA {n}"))?;
         ensure!(
             destinations.insert((target, slice)),
             "duplicate target {target}"
         );
         let dn = ad.tensor(k)?;
-        let un = format!("{n}.lora_up.weight");
+        let un = format!("{n}{up_suffix}");
         let up = ad.tensor(&un)?;
         let an = format!("{n}.alpha");
         let alpha = if ad.names().contains(&an.as_str()) {
@@ -834,6 +858,14 @@ mod tests {
     }
     #[test]
     fn names() {
+        assert_eq!(
+            adapter_alias("base_model.model.unet.down_blocks.0.attentions.0.to_q"),
+            "lora_unet_down_blocks_0_attentions_0_to_q"
+        );
+        assert_eq!(
+            adapter_alias("text_encoder_2.base_model.model.text_model.encoder.layers.0.mlp.fc1"),
+            "lora_te2_text_model_encoder_layers_0_mlp_fc1"
+        );
         for (a, b) in [
             (
                 "input_blocks.7.1.transformer_blocks.2.attn1.to_q",

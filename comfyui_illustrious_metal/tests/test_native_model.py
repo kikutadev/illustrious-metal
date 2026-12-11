@@ -47,6 +47,35 @@ class NativeModelTests(unittest.TestCase):
             self.assertIsNone(predictor.child)
             self.assertEqual(child.poll(),0)
 
+    def test_controllora_without_base_weights_rejected(self):
+        class ControlLora: pass
+        control=types.SimpleNamespace(previous_controlnet=ControlLora())
+        with patch.dict(sys.modules,{"comfy.controlnet":types.SimpleNamespace(ControlLora=ControlLora)}):
+            with self.assertRaisesRegex(ValueError,"materialized base"):
+                native.check_control_models({"positive":[{"control":control}]},True)
+            native.check_control_models({"positive":[{"control":control}]},False)
+            native.check_control_models({"positive":[{}]},True)
+
+    def test_control_entries_pop_order_broadcast_and_validation(self):
+        down=torch.ones((1,320,16,24))
+        middle=torch.full((2,1280,4,6),2.)
+        up=torch.full((1,1280,1,1),3.)
+        control={"input":[None,down],"middle":[middle],"output":[up]}
+        entries=native.control_entries(control,2,16,24)
+        self.assertEqual(tuple(entries[0].shape),(2,320,16,24))
+        self.assertIsNone(entries[1])
+        self.assertTrue(torch.equal(entries[9],middle))
+        self.assertEqual(tuple(entries[10].shape),(2,1280,4,6))
+        self.assertTrue(torch.all(entries[10]==3))
+        self.assertEqual(len(control["input"]),2)
+        t2i=native.control_entries({"input":[None]*9+[down]},2,16,24)
+        self.assertTrue(torch.equal(t2i[0],entries[0]))
+        for bad in ({"output":[torch.zeros(1,320,4,6)]},
+                    {"input":[down]+[None]*9},{"middle":[torch.zeros(3,1280,4,6)]},
+                    {"other":[]},{"input":[torch.zeros(1,320,15,24)]}):
+            with self.assertRaises(ValueError):
+                native.control_entries(bad,2,16,24)
+
     def test_clip_lora_chain_zero_independent_strength_and_missing_target(self):
         class Clip:
             cond_stage_model=object()

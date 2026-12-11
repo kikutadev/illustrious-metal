@@ -16,6 +16,52 @@ import torch
 import comfy.model_management as model_management
 
 
+def check_control_models(conds, native_only):
+    # ControlLoRA constructs a ControlNet by copying actual base U-Net weights.
+    # The zero-parameter native checkpoint cannot supply those weights.
+    if not native_only:
+        return
+    from comfy.controlnet import ControlLora
+    for group in conds.values():
+        for entry in group:
+            control=entry.get("control")
+            while control is not None:
+                if isinstance(control,ControlLora):
+                    raise ValueError("ControlLoRA requires a materialized base U-Net; use a full SDXL ControlNet or T2I adapter")
+                control=getattr(control,"previous_controlnet",None)
+
+
+def control_entries(control, batch, height, width):
+    """Map ComfyUI pop-order residuals to SDXL's block boundaries, without mutating lists."""
+    if control is None:
+        return [None]*19
+    if not isinstance(control,dict) or set(control)-{"input","middle","output"}:
+        raise ValueError("Unsupported SDXL control residual container")
+    channels=(320,320,320,320,640,640,640,1280,1280)
+    entries=[None]*19
+    for name,offset,count in (("input",0,9),("middle",9,1),("output",10,9)):
+        values=control.get(name,[])
+        if not isinstance(values,(list,tuple)):
+            raise ValueError(f"Unsupported SDXL control residual list: {name}")
+        # ComfyUI's SDXL T2I adapter includes a leading unused None.
+        # The reference U-Net pops only its actual block count.
+        excess=max(0,len(values)-count)
+        if any(v is not None for v in values[:excess]):
+            raise ValueError(f"Unsupported SDXL control residual count: {name}")
+        for i,tensor in enumerate(reversed(values[excess:])):
+            if tensor is None:
+                continue
+            block=i if name=="input" else 8 if name=="middle" else 8-i
+            scale=1 if block<3 else 2 if block<6 else 4
+            shape=(batch,channels[block],height//scale,width//scale)
+            if (not isinstance(tensor,torch.Tensor) or tensor.ndim!=4
+                    or any(a not in (1,b) for a,b in zip(tensor.shape,shape))
+                    or tensor.shape[1]!=shape[1] or not tensor.is_floating_point()):
+                raise ValueError(f"Invalid SDXL {name} control residual {i}: expected broadcastable {shape}")
+            entries[offset+i]=tensor.expand(shape)
+    return entries
+
+
 class Predictor:
     def __init__(self, command):
         self.command = command
@@ -58,15 +104,16 @@ class Predictor:
                         logging.info("Illustrious Metal predictor: %s",diagnostics[-8192:])
 
     def _read(self, count):
-        chunks = bytearray()
+        chunks = bytearray(count)
+        view = memoryview(chunks)
         fd = self.child.stdout.fileno()
-        while len(chunks) < count:
+        while view:
             model_management.throw_exception_if_processing_interrupted()
             if select.select([fd],[],[],0.25)[0]:
-                data = os.read(fd,min(count-len(chunks),65536))
-                if not data:
+                n = os.readv(fd,[view[:65536]])
+                if not n:
                     raise EOFError("Native predictor closed stdout")
-                chunks.extend(data)
+                view=view[n:]
         return chunks
 
     def _write(self, data):
@@ -77,19 +124,32 @@ class Predictor:
             if select.select([],[fd],[],0.25)[1]:
                 view = view[os.write(fd,view[:65536]):]
 
-    def evaluate(self, x, t, context, adm):
+    def _write_tensor(self, tensor):
+        # Keep the contiguous CPU array alive during the pipe write. Avoid
+        # copying every large ControlNet residual again via ndarray.tobytes().
+        array=tensor.detach().cpu().float().contiguous().numpy().astype("<f4",copy=False)
+        self._write(memoryview(array).cast("B"))
+
+    def evaluate(self, x, t, context, adm, control=None):
         child = self.child
         if child is None:
             raise RuntimeError("Native predictor must run within a sampling session")
         b,c,h,w = x.shape
         header = dict(batch=b,width=w,height=h,tokens=context.shape[1],timestep=float(t))
+        entries=control_entries(control,b,h,w)
+        mask=sum(1<<i for i,value in enumerate(entries) if value is not None)
+        if mask:
+            header["control"]=mask
         self._write(json.dumps(header).encode()+b"\n")
         for a in (x.permute(0,2,3,1),context,adm):
-            self._write(a.detach().cpu().float().contiguous().numpy().astype("<f4",copy=False).tobytes())
+            self._write_tensor(a)
+        for value in entries:
+            if value is not None:
+                self._write_tensor(value.permute(0,2,3,1))
         data = self._read(b*h*w*4*4)
         if len(data) != b*h*w*4*4:
             raise EOFError("Incomplete native epsilon response")
-        result = np.frombuffer(data,dtype="<f4").copy().reshape(b,h,w,4).transpose(0,3,1,2)
+        result = np.frombuffer(data,dtype="<f4").reshape(b,h,w,4).transpose(0,3,1,2)
         if not np.isfinite(result).all():
             raise RuntimeError("Nonfinite native epsilon response")
         return torch.from_numpy(np.ascontiguousarray(result)).to(x.device)
@@ -201,6 +261,7 @@ def wrap_model(model, checkpoint, command):
     def outer(executor,*args,**kwargs):
         patcher=executor.class_obj.model_patcher
         _check_model(patcher,checkpoint,wrapped=True)
+        check_control_models(executor.class_obj.conds,isinstance(patcher.model.diffusion_model,NativeDiffusion))
         if predictor.child is not None:
             raise RuntimeError("Concurrent Illustrious Metal sampling is unsupported")
         with patched_command(command,patcher) as cmd:
@@ -212,8 +273,8 @@ def wrap_model(model, checkpoint, command):
                 predictor.command=command
     def diffusion(executor,x,timesteps=None,context=None,y=None,control=None,transformer_options=None,**kwargs):
         options = transformer_options or {}
-        if control is not None or options.get("patches") or options.get("patches_replace"):
-            raise ValueError("ControlNet and transformer patches are unsupported by native MODEL")
+        if options.get("patches") or options.get("patches_replace"):
+            raise ValueError("Transformer patches are unsupported by native MODEL")
         if any(v is not None for v in kwargs.values()):
             raise ValueError(f"Unsupported native UNet arguments: {sorted(kwargs)}")
         if x.ndim!=4 or x.shape[1]!=4 or context is None or y is None:
@@ -229,7 +290,13 @@ def wrap_model(model, checkpoint, command):
         while i<b:
             model_management.throw_exception_if_processing_interrupted()
             n=2 if i+1<b and times[i]==times[i+1] else 1
-            parts.append(predictor.evaluate(x[i:i+n],times[i],context[i:i+n],y[i:i+n]))
+            # ComfyUI may broadcast residuals across a batch. Slice only
+            # full-batch tensors, preserving singletons and pop order.
+            chunk=None
+            if control is not None:
+                chunk={key:[v[i:i+n] if isinstance(v,torch.Tensor) and v.shape[0]==b else v for v in values]
+                       for key,values in control.items()}
+            parts.append(predictor.evaluate(x[i:i+n],times[i],context[i:i+n],y[i:i+n],chunk))
             i+=n
         model_management.throw_exception_if_processing_interrupted()
         return torch.cat(parts,dim=0)
@@ -262,7 +329,24 @@ def apply_clip_loras(clip, loras):
         if strength == 0:
             continue
         tensors = utils.load_torch_file(str(path), safe_load=True)
-        text = {k: v for k, v in tensors.items() if k.startswith(("lora_te1_", "lora_te2_"))}
+        text = {}
+        for key, value in tensors.items():
+            normalized = key.removeprefix("base_model.model.")
+            if normalized.startswith(("text_encoder.", "text_encoder_2.")):
+                prefix, _, rest = normalized.partition(".")
+                rest = rest.removeprefix("base_model.model.")
+                for suffix in (".lora_A.default.weight", ".lora_B.default.weight", ".lora_A.weight", ".lora_B.weight", ".alpha"):
+                    if rest.endswith(suffix):
+                        stem = rest[:-len(suffix)].replace(".", "_")
+                        suffix = suffix.replace(".default", "")
+                        normalized = ("lora_te1_" if prefix == "text_encoder" else "lora_te2_") + stem + suffix
+                        break
+                else:
+                    raise ValueError("Unsupported dotted CLIP LoRA tensor")
+            if normalized.startswith(("lora_te1_", "lora_te2_")):
+                if normalized in text:
+                    raise ValueError("Duplicate CLIP LoRA tensor")
+                text[normalized] = value
         if not text:
             continue
         stems = {k.split(".", 1)[0] for k in text}

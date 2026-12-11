@@ -34,6 +34,9 @@ def main():
     parser.add_argument("--standard-edit", action="store_true", help="Run standard image-to-image and latent mask graph after native KSampler")
     parser.add_argument("--advanced-workflows", action="store_true", help="Qualify standard advanced/custom sampling, MODEL-only LoRA, batch and tiled VAE")
     parser.add_argument("--regional", action="store_true", help="Test ordinary ConditioningSetArea and ConditioningCombine with a small region")
+    parser.add_argument("--control", type=Path, action="append", default=[], help="Test a full SDXL ControlNet or T2I adapter")
+    parser.add_argument("--control-image", type=Path, help="Reference image for standard Canny preprocessing")
+    parser.add_argument("--control-compare", action="store_true", help="Compare combined, scheduled control against stock MPS")
     parser.add_argument("--seed", type=int, default=391803)
     parser.add_argument("--cfg", type=float, default=5)
     parser.add_argument("--mps", action="store_true", help="Also render an ordinary ComfyUI KSampler graph (seed matched, not noise matched)")
@@ -48,8 +51,12 @@ def main():
     parser.add_argument("--refine-width", type=int, default=640)
     parser.add_argument("--refine-height", type=int, default=640)
     args = parser.parse_args()
-    if (args.standard_lora or args.standard_edit or args.advanced_workflows or args.regional) and not args.native_checkpoint:
+    if (args.standard_lora or args.standard_edit or args.advanced_workflows or args.regional or args.control) and not args.native_checkpoint:
         parser.error("standard LoRA/edit requires --native-checkpoint")
+    if args.control_compare and len(args.control)!=2:
+        parser.error("--control-compare requires exactly two control models")
+    if args.control and not args.control_image:
+        parser.error("--control requires --control-image")
     if args.resident_mib and not args.native_checkpoint:
         parser.error("--resident-mib requires --native-checkpoint")
     if args.native_only and (not args.mps or args.shared):
@@ -73,6 +80,16 @@ def main():
             p = base / folder
             p.parent.mkdir(parents=True, exist_ok=True)
             p.symlink_to(target)
+        if args.control:
+            for path in args.control:
+                p=base/"models/controlnet"/path.name
+                p.parent.mkdir(parents=True,exist_ok=True)
+                p.symlink_to(path.resolve())
+            p=base/"input"/"control-reference.png"
+            p.parent.mkdir(parents=True,exist_ok=True)
+            from PIL import Image
+            with Image.open(args.control_image) as im:
+                im.convert("RGB").resize((args.width,args.height),Image.Resampling.LANCZOS).save(p)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1",0))
             port = sock.getsockname()[1]
@@ -229,6 +246,61 @@ def main():
                     if not args.native_checkpoint and len(adapters)!=1:
                         raise ValueError("Native MODEL wrapper test requires one adapter")
                 native = submit(graph, "native")
+                if args.control:
+                    import copy
+                    from PIL import Image, ImageChops
+                    def controlled(path,strength,name):
+                        g=copy.deepcopy(graph)
+                        g.update({
+                            "190":{"class_type":"LoadImage","inputs":{"image":"control-reference.png"}},
+                            "191":{"class_type":"Canny","inputs":{"image":["190",0],"low_threshold":0.1,"high_threshold":0.2}},
+                            "192":{"class_type":"ControlNetLoader","inputs":{"control_net_name":path.name}},
+                            "193":{"class_type":"ControlNetApplyAdvanced","inputs":{"positive":["103",0],"negative":["104",0],"control_net":["192",0],"image":["191",0],"strength":strength,"start_percent":0.0,"end_percent":1.0}}
+                        })
+                        g["106"]["inputs"].update(positive=["193",0],negative=["193",1])
+                        g["2"]["inputs"]["filename_prefix"]=name
+                        return submit(g,name)
+                    if args.control_compare:
+                        # Full ControlNet and T2I inject different block lists.
+                        # Test both together, with an early-only control schedule.
+                        g=copy.deepcopy(graph)
+                        g.update({
+                            "190":{"class_type":"LoadImage","inputs":{"image":"control-reference.png"}},
+                            "191":{"class_type":"Canny","inputs":{"image":["190",0],"low_threshold":0.1,"high_threshold":0.2}},
+                            "192":{"class_type":"ControlNetLoader","inputs":{"control_net_name":args.control[0].name}},
+                            "193":{"class_type":"ControlNetApplyAdvanced","inputs":{"positive":["103",0],"negative":["104",0],"control_net":["192",0],"image":["191",0],"strength":0.7,"start_percent":0.0,"end_percent":0.65}},
+                            "194":{"class_type":"ControlNetLoader","inputs":{"control_net_name":args.control[1].name}},
+                            "195":{"class_type":"ControlNetApplyAdvanced","inputs":{"positive":["193",0],"negative":["193",1],"control_net":["194",0],"image":["191",0],"strength":0.35,"start_percent":0.0,"end_percent":0.8}}
+                        })
+                        g["106"]["inputs"].update(positive=["195",0],negative=["195",1])
+                        g["2"]["inputs"]["filename_prefix"]="combined-native"
+                        native_control=submit(g,"combined-native")
+                        g["100"]={"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":checkpoint.name}}
+                        model,clip=["100",0],["100",1]
+                        for j,path in enumerate(adapters):
+                            i=str(210+j)
+                            g[i]={"class_type":"LoraLoader","inputs":{"model":model,"clip":clip,"lora_name":path.name,"strength_model":args.strength_model,"strength_clip":args.strength_clip}}
+                            model,clip=[i,0],[i,1]
+                        g["103"]["inputs"]["clip"]=clip
+                        g["104"]["inputs"]["clip"]=clip
+                        g["106"]["inputs"]["model"]=model
+                        g["2"]["inputs"]["filename_prefix"]="combined-stock"
+                        stock=submit(g,"combined-stock")
+                        import numpy as np
+                        a=np.asarray(Image.open(native_control).convert("RGB"),dtype=np.float64)
+                        b=np.asarray(Image.open(stock).convert("RGB"),dtype=np.float64)
+                        mse=np.mean((a-b)**2)
+                        result={"mae":float(np.mean(np.abs(a-b))),"psnr":float(10*np.log10(255**2/mse)) if mse else None}
+                        (output/"control-comparison.json").write_text(json.dumps(result,indent=2)+"\n")
+                        print("Combined scheduled controls, native vs stock MPS:",result,flush=True)
+                    for i,path in enumerate(args.control if not args.control_compare else []):
+                        zero=controlled(path,0.0,f"control-{i}-zero")
+                        with Image.open(native) as a,Image.open(zero) as b:
+                            assert ImageChops.difference(a.convert("RGB"),b.convert("RGB")).getbbox() is None
+                        active=controlled(path,0.8,f"control-{i}-active")
+                        with Image.open(native) as a,Image.open(active) as b:
+                            assert ImageChops.difference(a.convert("RGB"),b.convert("RGB")).getbbox() is not None
+                        print(f"{path.name}: zero matches baseline; active changes output",flush=True)
                 if args.regional:
                     import copy
                     from PIL import Image, ImageChops

@@ -1,6 +1,8 @@
 //! Persistent local SDXL epsilon predictor, one request at a time over stdio.
 //! JSON header line followed by little-endian FP32 NHWC latent, context and ADM.
-use crate::{args::Options, util::bytes, Checkpoint, Session, SessionConfig};
+use crate::{
+    args::Options, unet::ControlResiduals, util::bytes, Checkpoint, Session, SessionConfig,
+};
 use anyhow::{ensure, Context, Result};
 use std::io::{self, BufRead, Read, Write};
 
@@ -44,6 +46,26 @@ fn read_f32(input: &mut impl Read, count: usize) -> Result<Vec<f32>> {
         "nonfinite predictor input"
     );
     Ok(out)
+}
+// SDXL's nine down blocks have three spatial scales. The output residuals
+// are applied to the corresponding saved skip in reverse order.
+fn control_shape(req: &Request, index: usize) -> (usize, usize, usize) {
+    let block = if index < 9 {
+        index
+    } else if index == 9 {
+        8
+    } else {
+        18 - index
+    };
+    let channels = [320, 320, 320, 320, 640, 640, 640, 1280, 1280][block];
+    let scale = if block < 3 {
+        1
+    } else if block < 6 {
+        2
+    } else {
+        4
+    };
+    (req.height * req.batch / scale, req.width / scale, channels)
 }
 // Small exact-match LRU. Slot identity is assigned only after comparison,
 // never inferred from a potentially colliding hash or a reshaped batch.
@@ -141,7 +163,8 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         ensure!(line.last() == Some(&b'\n'), "invalid predictor header");
         let v: serde_json::Value = serde_json::from_slice(&line)?;
         ensure!(
-            v.as_object().is_some_and(|o| o.len() == 5),
+            v.as_object()
+                .is_some_and(|o| o.len() == 5 || (o.len() == 6 && o.contains_key("control"))),
             "predictor header fields"
         );
         let int = |k: &str| -> Result<usize> {
@@ -161,6 +184,23 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         let x = read_f32(&mut input, n)?;
         let context = read_f32(&mut input, req.batch * req.tokens * 2048)?;
         let adm = read_f32(&mut input, req.batch * 2816)?;
+        let mask = if v.get("control").is_some() {
+            int("control")?
+        } else {
+            0
+        };
+        ensure!(mask < (1 << 19), "invalid control residual mask");
+        let mut control: ControlResiduals = std::array::from_fn(|_| None);
+        for (i, entry) in control.iter_mut().enumerate() {
+            if mask & (1 << i) != 0 {
+                let (h, w, c) = control_shape(&req, i);
+                let residual = read_f32(&mut input, h * w * c)?;
+                // Exact zero strength must follow the ordinary predictor path.
+                if residual.iter().any(|&v| v != 0.) {
+                    *entry = Some(residual);
+                }
+            }
+        }
         let (slot, hit) = contexts.select(req.batch, &context);
         if hit {
             context_hits += 1;
@@ -178,7 +218,14 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         let result = objc::rc::autoreleasepool(|| -> Result<Vec<f32>> {
             model.weights.begin_step()?;
             let x = model.g.upload(&x, req.height * req.batch, req.width, 4)?;
-            let y = model.unet_adm(x, &context, &adm, req.timestep, req.batch)?;
+            let y = model.unet_adm(
+                x,
+                &context,
+                &adm,
+                req.timestep,
+                req.batch,
+                (mask != 0).then_some(&control),
+            )?;
             let result = model.g.read_tensor(&y)?;
             model.weights.finish_step()?;
             ensure!(

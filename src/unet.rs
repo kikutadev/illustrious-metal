@@ -8,6 +8,9 @@ use anyhow::{ensure, Context, Result};
 
 use std::fs;
 use std::time::Instant;
+
+// SDXL control residual order: down blocks 0..8, middle, up skip blocks 0..8.
+pub(crate) type ControlResiduals = [Option<Vec<f32>>; 19];
 fn sinusoidal(t: f32, d: usize) -> Vec<f32> {
     let a: Vec<f32> = (0..d / 2)
         .map(|i| t * (-10000f32.ln() * i as f32 / (d / 2) as f32).exp())
@@ -72,6 +75,38 @@ impl Model<'_> {
                 },
                 &[x.buffer(), y.buffer(), z.buffer()],
                 &[(x.h * x.w) as u32, x.c as u32, y.c as u32, 0],
+                size(z.n(), 1),
+                256,
+                false,
+            )
+        })?;
+        Ok(z)
+    }
+    fn apply_control(&self, h: &Tensor, residual: Option<&[f32]>) -> Result<()> {
+        if let Some(v) = residual {
+            let r = self.from_vec(v, h.h, h.w, h.c)?;
+            self.add(h, &r)?;
+        }
+        Ok(())
+    }
+    fn cat_control(&self, x: &Tensor, y: &Tensor, residual: Option<&[f32]>) -> Result<Tensor> {
+        let Some(v) = residual else {
+            return self.cat(x, y);
+        };
+        if y.precision() == Precision::F32 {
+            self.apply_control(y, Some(v))?;
+            return self.cat(x, y);
+        }
+        x.require(Precision::F32)?;
+        ensure!(x.h == y.h && x.w == y.w, "control concat");
+        let r = self.from_vec(v, y.h, y.w, y.c)?;
+        let z = self.g.activation(x.h, x.w, x.c + y.c, Precision::F32)?;
+        self.g.run(|cmd| {
+            self.g.encode(
+                cmd,
+                "concatenate_half_control",
+                &[x.buffer(), y.buffer(), r.buffer(), z.buffer()],
+                &[(x.h * x.w) as u32, x.c as u32, y.c as u32],
                 size(z.n(), 1),
                 256,
                 false,
@@ -153,7 +188,7 @@ impl Model<'_> {
         t: f32,
         stop: usize,
     ) -> Result<Tensor> {
-        self.unet_impl(x, context, pooled, t, stop, None)
+        self.unet_impl(x, context, pooled, t, stop, None, None)
     }
     // Normalized input, context and fully embedded ADM from an external sampler.
     pub(crate) fn unet_adm(
@@ -163,13 +198,14 @@ impl Model<'_> {
         adm: &[f32],
         t: f32,
         batch: usize,
+        control: Option<&ControlResiduals>,
     ) -> Result<Tensor> {
         ensure!(
             (1..=2).contains(&batch) && self.state.batch.get() == 1,
             "external UNet batch"
         );
         self.state.batch.set(batch);
-        let result = self.unet_impl(x, context, &[], t, 0, Some(adm));
+        let result = self.unet_impl(x, context, &[], t, 0, Some(adm), control);
         self.state.batch.set(1);
         result
     }
@@ -210,7 +246,7 @@ impl Model<'_> {
         let ctx = [pos, neg].concat();
         let pool = [pp, np].concat();
         self.state.batch.set(2);
-        let result = self.unet_impl(joined, &ctx, &pool, t, stop, None);
+        let result = self.unet_impl(joined, &ctx, &pool, t, stop, None, None);
         self.state.batch.set(1);
         result
     }
@@ -222,6 +258,7 @@ impl Model<'_> {
         t: f32,
         stop: usize,
         adm_override: Option<&[f32]>,
+        control: Option<&ControlResiduals>,
     ) -> Result<Tensor> {
         let batch = self.state.batch.get();
         let p = "model.diffusion_model";
@@ -322,6 +359,7 @@ impl Model<'_> {
         drop(a);
         self.silu(&emb)?;
         let mut h = self.conv(&x, &format!("{p}.input_blocks.0.0"), 1, 1, 1)?;
+        self.apply_control(&h, control.and_then(|c| c[0].as_deref()))?;
         self.trace(&h, "down0")?;
         if stop == 1 {
             return Ok(h);
@@ -339,6 +377,7 @@ impl Model<'_> {
                 }
             }
 
+            self.apply_control(&h, control.and_then(|c| c[i].as_deref()))?;
             self.trace(&h, &format!("down{i}"))?;
             if stop == i + 1 {
                 return Ok(h);
@@ -357,6 +396,7 @@ impl Model<'_> {
             h = self.res(h, &emb, &format!("{p}.middle_block.0"))?;
             h = self.spatial(h, &ctx, &format!("{p}.middle_block.1"), 10)?;
             h = self.res(h, &emb, &format!("{p}.middle_block.2"))?;
+            self.apply_control(&h, control.and_then(|c| c[9].as_deref()))?;
             self.trace(&h, "middle")?;
             if stop == 10 {
                 return Ok(h);
@@ -364,7 +404,9 @@ impl Model<'_> {
         }
         for i in if reuse { 3 } else { 0 }..9 {
             let k = format!("{p}.output_blocks.{i}");
-            let cat = self.cat(&h, &skip.pop().context("missing skip")?)?;
+            let saved = skip.pop().context("missing skip")?;
+            let cat = self.cat_control(&h, &saved, control.and_then(|c| c[10 + i].as_deref()))?;
+            drop(saved);
             drop(h);
             h = self.res(cat, &emb, &format!("{k}.0"))?;
             if i < 6 {

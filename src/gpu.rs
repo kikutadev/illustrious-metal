@@ -156,6 +156,7 @@ const KERNEL_NAMES: &[&str] = &[
     "qkv_direct_half",
     "linear_to_half",
     "concatenate_half",
+    "concatenate_half_control",
     "gn_apply_half",
     "conv_half_fragment64",
     "wg2_filter",
