@@ -5,7 +5,7 @@ import uuid
 import torch
 import comfy.model_management as model_management
 
-from .adapters import install_native_lora_keys, collect_native_lora, apply_clip_loras
+from .adapters import install_native_lora_keys, install_strict_loader, collect_native_lora, apply_clip_loras
 from .control import install_control_lora_source
 from .native_diffusion import NativeDiffusion
 from .native_model import wrap_model
@@ -68,6 +68,9 @@ def load_native_checkpoint(checkpoint, command, embedding_directory, loras=None)
     _,clip,vae,_=sd.load_state_dict_guess_config(weights,output_model=False,embedding_directory=embedding_directory,metadata=metadata)
     if clip is None or vae is None:
         raise ValueError("Checkpoint must include CLIP and VAE")
+    from comfy import lora
+    model.native_clip_aliases=lora.model_lora_keys_clip(clip.cond_stage_model,{})
+    install_strict_loader()
     del weights
     if sum(p.numel() for p in model.diffusion_model.parameters())!=0:
         raise RuntimeError("Native loader unexpectedly instantiated UNet weights")

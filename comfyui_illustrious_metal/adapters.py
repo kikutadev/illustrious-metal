@@ -19,10 +19,14 @@ def install_native_lora_keys():
     def discover(model,key_map=None):
         result=original(model,{} if key_map is None else key_map)
         if isinstance(getattr(model,"diffusion_model",None),NativeDiffusion):
+            def register(alias,target):
+                if alias in result and result[alias]!=target:
+                    raise ValueError("Conflicting native LoRA alias: "+alias)
+                result[alias]=target
             for key in model.native_weight_shapes:
                 stem=key[len("diffusion_model."):-len(".weight")]
-                result["lora_unet_"+stem.replace(".","_")]=key
-                result[key[:-len(".weight")]]=key
+                register("lora_unet_"+stem.replace(".","_"),key)
+                register(key[:-len(".weight")],key)
             # Comfy's SDXL key map primarily exposes older processor aliases.
             # Accept ordinary modern PEFT/Diffusers paths on the native MODEL.
             for alias,target in list(result.items()):
@@ -32,14 +36,91 @@ def install_native_lora_keys():
                     plain=alias.replace(".processor.",".")
                     if plain.endswith(".to_out"):
                         plain+=".0"
-                    result[plain]=target
-                    result["base_model.model."+plain]=target
+                    register(plain,target)
+                    register("base_model.model."+plain,target)
                     if plain.startswith("unet."):
-                        result["unet.base_model.model."+plain[len("unet."):]]=target
-                        result["base_model.model."+plain[len("unet."):]]=target
+                        register("unet.base_model.model."+plain[len("unet."):],target)
+                        register("base_model.model."+plain[len("unet."):],target)
         return result
     discover._illustrious_native_keys=True
     lora.model_lora_keys_unet=discover
+
+
+# The same ordinary pair spellings supported by the native Rust planner.
+PAIR_SUFFIXES=(
+    (".lora_down.weight",".lora_up.weight"),
+    (".lora_A.weight",".lora_B.weight"),
+    (".lora_A.default.weight",".lora_B.default.weight"),
+    (".lora_A",".lora_B"),
+    (".lora.down.weight",".lora.up.weight"),
+    ("_lora.down.weight","_lora.up.weight"),
+    (".lora_linear_layer.down.weight",".lora_linear_layer.up.weight"),
+)
+
+
+def canonical_alias(stem,unet,clip):
+    # Prefer actual Comfy aliases, including its original SDXL mapping.
+    if stem in unet:return "model",stem,unet[stem]
+    if stem in clip:return "clip",stem,clip[stem]
+    normalized=stem.removeprefix("base_model.model.")
+    for prefix,kind in (("unet.","lora_unet_"),("diffusion_model.","lora_unet_"),
+                        ("text_encoder.","lora_te1_"),("text_encoder_2.","lora_te2_")):
+        if normalized.startswith(prefix):
+            rest=normalized[len(prefix):].removeprefix("base_model.model.").replace(".processor.",".")
+            if kind=="lora_unet_" and rest.endswith(".to_out"):rest+=".0"
+            normalized=kind+rest.replace(".","_")
+            break
+    else:
+        if normalized.startswith(("down_blocks.","up_blocks.","mid_block.","conv_in","conv_out","time_embedding.","add_embedding.")):
+            normalized="lora_unet_"+normalized.replace(".","_")
+    if normalized in unet:return "model",normalized,unet[normalized]
+    if normalized in clip:return "clip",normalized,clip[normalized]
+    raise ValueError("Unmapped native SDXL LoRA target: "+stem)
+
+
+def normalize_adapter(weights,unet,clip,include_clip):
+    """Fail closed on incomplete/duplicate pairs, preserving the exact factors."""
+    used=set();destinations=set();out={}
+    for key,value in weights.items():
+        for down,up in PAIR_SUFFIXES:
+            if not key.endswith(down):continue
+            stem=key[:-len(down)]
+            scope,alias,target=canonical_alias(stem,unet,clip)
+            if not isinstance(target,str):
+                raise ValueError("Unsupported sliced SDXL LoRA target: "+stem)
+            destination=(scope,target)
+            if destination in destinations:
+                raise ValueError("Duplicate SDXL LoRA target: "+stem)
+            destinations.add(destination)
+            up_name=stem+up
+            if up_name not in weights:raise ValueError("Missing SDXL LoRA up factor: "+stem)
+            used.update((key,up_name))
+            alpha=stem+".alpha"
+            if alpha in weights:used.add(alpha)
+            if scope=="model" or include_clip:
+                out[alias+".lora_down.weight"]=value
+                out[alias+".lora_up.weight"]=weights[up_name]
+                if alpha in weights:out[alias+".alpha"]=weights[alpha]
+            break
+    if not destinations or used!=set(weights):
+        raise ValueError("Unsupported or orphan SDXL LoRA tensors")
+    return out
+
+
+def install_strict_loader():
+    from comfy import sd,lora as lora_api
+    original=sd.load_lora_for_models
+    if getattr(original,"_illustrious_native_strict",False):return
+    @functools.wraps(original)
+    def load(model,clip,lora,strength_model,strength_clip,*args,**kwargs):
+        if model is not None and isinstance(getattr(model.model,"diffusion_model",None),NativeDiffusion):
+            unet=lora_api.model_lora_keys_unet(model.model,{})
+            text=(lora_api.model_lora_keys_clip(clip.cond_stage_model,{}) if clip is not None
+                  else model.model.native_clip_aliases)
+            lora=normalize_adapter(lora,unet,text,clip is not None)
+        return original(model,clip,lora,strength_model,strength_clip,*args,**kwargs)
+    load._illustrious_native_strict=True
+    sd.load_lora_for_models=load
 
 
 def collect_native_lora(patches, shapes, strength, strength_model):
