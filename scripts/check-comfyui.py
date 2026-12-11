@@ -249,11 +249,25 @@ def main():
                     del graph["1"]
                     if not args.native_checkpoint and len(adapters)!=1:
                         raise ValueError("Native MODEL wrapper test requires one adapter")
+                def use_standard_loras(g, *, stock=False):
+                    if stock:
+                        g["100"]={"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":checkpoint.name}}
+                    else:
+                        g["100"]["inputs"].pop("loras", None)
+                    model,clip=["100",0],["100",1]
+                    for j,path in enumerate(adapters):
+                        i=str(210+j)
+                        g[i]={"class_type":"LoraLoader","inputs":{"model":model,"clip":clip,"lora_name":path.name,"strength_model":args.strength_model,"strength_clip":args.strength_clip}}
+                        model,clip=[i,0],[i,1]
+                    g["103"]["inputs"]["clip"]=clip
+                    g["104"]["inputs"]["clip"]=clip
+                    g["106"]["inputs"]["model"]=model
+
                 native = submit(graph, "native")
                 if args.control:
                     import copy
                     from PIL import Image, ImageChops
-                    def controlled(path,strength,name,stock=False):
+                    def controlled(path,strength,name,stock=False,standard=False):
                         g=copy.deepcopy(graph)
                         g.update({
                             "190":{"class_type":"LoadImage","inputs":{"image":"control-reference.png"}},
@@ -263,16 +277,8 @@ def main():
                         })
                         g["106"]["inputs"].update(positive=["193",0],negative=["193",1])
                         g["2"]["inputs"]["filename_prefix"]=name
-                        if stock:
-                            g["100"]={"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":checkpoint.name}}
-                            model,clip=["100",0],["100",1]
-                            for j,path in enumerate(adapters):
-                                i=str(210+j)
-                                g[i]={"class_type":"LoraLoader","inputs":{"model":model,"clip":clip,"lora_name":path.name,"strength_model":args.strength_model,"strength_clip":args.strength_clip}}
-                                model,clip=[i,0],[i,1]
-                            g["103"]["inputs"]["clip"]=clip
-                            g["104"]["inputs"]["clip"]=clip
-                            g["106"]["inputs"]["model"]=model
+                        if stock or standard:
+                            use_standard_loras(g, stock=stock)
                         return submit(g,name)
                     if args.control_compare:
                         # Full ControlNet and T2I inject different block lists.
@@ -289,15 +295,7 @@ def main():
                         g["106"]["inputs"].update(positive=["195",0],negative=["195",1])
                         g["2"]["inputs"]["filename_prefix"]="combined-native"
                         native_control=submit(g,"combined-native")
-                        g["100"]={"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":checkpoint.name}}
-                        model,clip=["100",0],["100",1]
-                        for j,path in enumerate(adapters):
-                            i=str(210+j)
-                            g[i]={"class_type":"LoraLoader","inputs":{"model":model,"clip":clip,"lora_name":path.name,"strength_model":args.strength_model,"strength_clip":args.strength_clip}}
-                            model,clip=[i,0],[i,1]
-                        g["103"]["inputs"]["clip"]=clip
-                        g["104"]["inputs"]["clip"]=clip
-                        g["106"]["inputs"]["model"]=model
+                        use_standard_loras(g, stock=True)
                         g["2"]["inputs"]["filename_prefix"]="combined-stock"
                         stock=submit(g,"combined-stock")
                         import numpy as np
@@ -315,6 +313,12 @@ def main():
                         with Image.open(native) as a,Image.open(active) as b:
                             assert ImageChops.difference(a.convert("RGB"),b.convert("RGB")).getbbox() is not None
                         print(f"{path.name}: zero matches baseline; active changes output",flush=True)
+                        if args.standard_lora:
+                            for strength,expected in [(0.0,zero),(0.8,active)]:
+                                ordinary=controlled(path,strength,f"control-{i}-standard-lora-{strength}",standard=True)
+                                with Image.open(expected) as a,Image.open(ordinary) as b:
+                                    assert ImageChops.difference(a.convert("RGB"),b.convert("RGB")).getbbox() is None
+                            print(f"{path.name}: standard/native LoRA chains match with zero and active control",flush=True)
                         if args.control_stock:
                             import numpy as np
                             stock=controlled(path,0.8,f"control-{i}-stock",stock=True)
@@ -443,14 +447,7 @@ def main():
                     print("Two distinct batch outputs with tiled VAE decode",flush=True)
                 if args.standard_lora:
                     from PIL import Image, ImageChops
-                    graph["100"]["inputs"].pop("loras")
-                    model,clip=["100",0],["100",1]
-                    for i,adapter in enumerate(adapters,150):
-                        graph[str(i)]={"class_type":"LoraLoader","inputs":{"model":model,"clip":clip,"lora_name":adapter.name,"strength_model":args.strength_model,"strength_clip":args.strength_clip}}
-                        model,clip=[str(i),0],[str(i),1]
-                    graph["106"]["inputs"]["model"]=model
-                    graph["103"]["inputs"]["clip"]=clip
-                    graph["104"]["inputs"]["clip"]=clip
+                    use_standard_loras(graph)
                     graph["2"]["inputs"]["filename_prefix"]="standard-lora"
                     standard_lora=submit(graph,"standard-lora")
                     with Image.open(native) as a, Image.open(standard_lora) as b:

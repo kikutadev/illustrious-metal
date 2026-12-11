@@ -15,6 +15,9 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 
 Separate CPU-only adapter mapping/validation, GPU folding, and file-backed storage; use named merge jobs instead of positional tuples. Preserve target order, per-adapter rounding, and exact output. Qualify standard ComfyUI LoRA Loader with active ControlLoRA against the custom chain, including zero-strength identity. Keep artwork private unless explicitly owner-liked.
 
+- Split adapter planning, Metal folding, and storage/merge orchestration into separate Rust modules. Existing 57 Rust tests and release build pass.
+- Actual ComfyUI six-graph regression: WAI v17, FaceLightUp model 0.35 / CLIP 0, Canny ControlLoRA rank128, 512×768, six steps. Native and standard LoRA Loader graphs both match exactly at control strength 0 and 0.8; zero also matches both ordinary no-control graphs. Active control changes the output. RGB SHA-256 prefixes: zero/no-control d2af2a181717b8b04a6c; active eeffb7eb7848fbeaae70. All six history records report successful completion. This verifies the combined graph path, not speed or artistic quality.
+
 ## Current pass: separate Comfy integration from engine internals
 
 Keep the normal Comfy MODEL/CLIP/VAE workflow and standalone CLI functional. Separate checkpoint loading, adapter conversion, control weight sourcing, predictor transport and node registration. Share single/batch render option and output handling; make Rust request validation independent of GPU execution. Preserve wire layout, model weights, sampler behavior and existing workflow names. Gate changes with CPU protocol tests and actual Comfy renders compared to previous results. Keep unreviewed artwork private.
