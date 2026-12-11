@@ -136,8 +136,6 @@ def collect_native_lora(patches, shapes, strength, strength_model):
         if not isinstance(key,str) or name not in shapes:
             raise ValueError(f"Unsupported native MODEL patch target: {name}")
         accepted.append(key)
-        if strength==0:
-            continue
         if type(patch) is not LoRAAdapter:
             raise ValueError(f"Unsupported native MODEL adapter: {type(patch).__name__}")
         up, down, alpha, mid, dora, reshape = patch.weights
@@ -154,12 +152,27 @@ def collect_native_lora(patches, shapes, strength, strength_model):
         for suffix, value in ((".lora_up.weight",up),(".lora_down.weight",down)):
             if value.dtype not in (torch.float16,torch.bfloat16,torch.float32):
                 raise ValueError("Unsupported native LoRA dtype")
-            tensors[stem+suffix]=value.detach()
+            if strength!=0:
+                tensors[stem+suffix]=value.detach()
         if alpha is not None:
             if not math.isfinite(float(alpha)):
                 raise ValueError("Nonfinite native LoRA alpha")
-            tensors[stem+".alpha"]=torch.tensor(float(alpha),dtype=torch.float32)
+            if strength!=0:
+                tensors[stem+".alpha"]=torch.tensor(float(alpha),dtype=torch.float32)
     return accepted,tensors
+
+
+def export_tensors(tensors):
+    """Borrow independent contiguous CPU factors; copy only aliased storage."""
+    packed={};seen=set()
+    for key,value in tensors.items():
+        tensor=value.detach().cpu().contiguous()
+        storage=tensor.untyped_storage().data_ptr()
+        if storage in seen:
+            tensor=tensor.clone()
+        seen.add(storage)
+        packed[key]=tensor
+    return packed
 
 
 @contextlib.contextmanager
@@ -174,7 +187,7 @@ def patched_command(command, patcher):
         cmd=list(command)
         for i,(strength,tensors) in enumerate(groups):
             path=Path(tmp)/f"{i}.safetensors"
-            save_file({k:v.cpu().contiguous().clone() for k,v in tensors.items()},str(path))
+            save_file(export_tensors(tensors),str(path))
             cmd.extend(["--lora",str(path),"--lora-scale",str(strength),"--lora-clip-scale","0"])
         yield cmd
 
@@ -191,23 +204,8 @@ def apply_clip_loras(clip, loras):
             continue
         tensors = utils.load_torch_file(str(path), safe_load=True)
         text = {}
-        suffixes=(
-            (".lora_A.default.weight",".lora_down.weight"),
-            (".lora_B.default.weight",".lora_up.weight"),
-            (".lora_A.weight",".lora_down.weight"),
-            (".lora_B.weight",".lora_up.weight"),
-            (".lora_A",".lora_down.weight"),
-            (".lora_B",".lora_up.weight"),
-            (".lora.down.weight",".lora_down.weight"),
-            (".lora.up.weight",".lora_up.weight"),
-            ("_lora.down.weight",".lora_down.weight"),
-            ("_lora.up.weight",".lora_up.weight"),
-            (".lora_linear_layer.down.weight",".lora_down.weight"),
-            (".lora_linear_layer.up.weight",".lora_up.weight"),
-            (".lora_down.weight",".lora_down.weight"),
-            (".lora_up.weight",".lora_up.weight"),
-            (".alpha",".alpha"),
-        )
+        suffixes=tuple((suffix,canonical) for pair in PAIR_SUFFIXES
+                       for suffix,canonical in zip(pair,(".lora_down.weight",".lora_up.weight")))+((".alpha",".alpha"),)
         for key, value in tensors.items():
             normalized = key.removeprefix("base_model.model.")
             dotted=normalized.startswith(("text_encoder.", "text_encoder_2."))

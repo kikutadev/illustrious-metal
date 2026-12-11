@@ -263,8 +263,9 @@ class NativeModelTests(unittest.TestCase):
             self.assertEqual(len(tensors),3)
             self.assertEqual(adapters.collect_native_lora({key:p},shapes,0,1),([key],{}))
             for bad in (object(),LoRAAdapter((up,down,2,None,torch.ones(1),None)),LoRAAdapter((up,down[:,:,:,:0],2,None,None,None))):
-                with self.assertRaises(ValueError):
-                    adapters.collect_native_lora({key:bad},shapes,.5,1)
+                for strength in (.5,0):
+                    with self.assertRaises(ValueError):
+                        adapters.collect_native_lora({key:bad},shapes,strength,1)
             with self.assertRaises(ValueError):
                 adapters.collect_native_lora({key:p},shapes,float("nan"),1)
             with self.assertRaises(ValueError):
