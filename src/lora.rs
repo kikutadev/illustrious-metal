@@ -20,7 +20,7 @@ mod plan;
 use fold::fold_weight;
 #[cfg(test)]
 use plan::{adapter_alias, alias, scale};
-use plan::{adapter_jobs, MergeJob};
+use plan::{adapter_jobs, adapter_jobs_with_aliases, checkpoint_aliases, MergeJob};
 
 /// A private, file-backed overlay. Clean file pages can be reclaimed; only
 /// the current merge's working buffers need anonymous memory.
@@ -64,12 +64,16 @@ pub(crate) fn fold_adapters(
         mapping: None,
         ranges: HashMap::new(),
     };
+    if specs.is_empty() {
+        return Ok((overlay, json!([])));
+    }
+    let aliases = checkpoint_aliases(st)?;
     let mut end = 0usize;
     let mut reports = Vec::new();
     for (path, strength, clip_strength) in specs {
         let map = unsafe { Mmap::map(&fs::File::open(path)?)? };
         let ad = SafeTensors::deserialize(&map)?;
-        let jobs = adapter_jobs(st, &ad, (*strength, *clip_strength))?;
+        let jobs = adapter_jobs_with_aliases(st, &ad, (*strength, *clip_strength), &aliases)?;
         let count = jobs.len();
         let mut inactive = 0;
         for MergeJob {
@@ -271,6 +275,35 @@ pub unsafe fn merge_lora(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn conflicting_checkpoint_aliases_are_rejected() -> Result<()> {
+        use safetensors::tensor::serialize;
+        let weight = [0u8; 2];
+        let view = || TensorView::new(Dtype::F16, vec![1, 1], &weight);
+        let valid = serialize(
+            [("model.diffusion_model.input_blocks.0.0.weight", view()?)],
+            None,
+        )?;
+        let st = SafeTensors::deserialize(&valid)?;
+        let aliases = checkpoint_aliases(&st)?;
+        assert_eq!(
+            aliases["lora_unet_conv_in"].0,
+            "model.diffusion_model.input_blocks.0.0.weight"
+        );
+        let invalid = serialize(
+            [
+                ("model.diffusion_model.input_blocks.0.0.weight", view()?),
+                ("model.diffusion_model.conv_in.weight", view()?),
+            ],
+            None,
+        )?;
+        let st = SafeTensors::deserialize(&invalid)?;
+        assert!(checkpoint_aliases(&st)
+            .unwrap_err()
+            .to_string()
+            .contains("ambiguous alias"));
+        Ok(())
+    }
     #[test]
     fn merge_partial_tiles_matches_cpu_and_preserves_inputs() -> Result<()> {
         use safetensors::tensor::serialize;

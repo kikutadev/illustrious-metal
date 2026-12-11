@@ -192,34 +192,39 @@ pub(super) struct MergeJob<'a, 'b> {
 
 // The SDXL checkpoint stores CLIP-G attention Q/K/V as a single matrix.
 // A Kohya text adapter addresses each projection separately.
-pub(super) fn adapter_jobs<'a, 'b>(
-    st: &SafeTensors<'a>,
-    ad: &SafeTensors<'b>,
-    strengths: (f32, f32),
-) -> Result<Vec<MergeJob<'a, 'b>>> {
-    ensure!(
-        strengths.0.is_finite() && strengths.1.is_finite(),
-        "nonfinite strength"
-    );
-    let mut aliases = HashMap::<String, (&str, Option<usize>)>::new();
+pub(super) type CheckpointAliases<'s> = HashMap<String, (&'s str, Option<usize>)>;
+
+pub(super) fn checkpoint_aliases<'s>(st: &'s SafeTensors<'_>) -> Result<CheckpointAliases<'s>> {
+    let mut aliases = HashMap::new();
+    let mut insert = |name: String, target: (&'s str, Option<usize>)| -> Result<()> {
+        if let Some(previous) = aliases.insert(name.clone(), target) {
+            ensure!(
+                previous == target,
+                "ambiguous alias {name}: {} and {}",
+                previous.0,
+                target.0
+            );
+        }
+        Ok(())
+    };
     for k in st.names() {
         if let Some(n) = alias(k) {
-            ensure!(aliases.insert(n, (k, None)).is_none(), "ambiguous alias");
+            insert(n, (k, None))?;
         }
         if let Some(n) = k
             .strip_prefix("model.diffusion_model.")
             .and_then(|n| n.strip_suffix(".weight"))
         {
-            aliases.insert(format!("lora_unet_{}", n.replace('.', "_")), (k, None));
+            insert(format!("lora_unet_{}", n.replace('.', "_")), (k, None))?;
         }
         if let Some(n) = k
             .strip_prefix("conditioner.embedders.0.transformer.text_model.encoder.layers.")
             .and_then(|n| n.strip_suffix(".weight"))
         {
-            aliases.insert(
+            insert(
                 format!("lora_te1_text_model_encoder_layers_{}", n.replace('.', "_")),
                 (k, None),
-            );
+            )?;
         }
         if let Some(n) = k.strip_prefix("conditioner.embedders.1.model.transformer.resblocks.") {
             let Some((layer, suffix)) = n.split_once('.') else {
@@ -228,7 +233,7 @@ pub(super) fn adapter_jobs<'a, 'b>(
             let prefix = format!("lora_te2_text_model_encoder_layers_{layer}_");
             if suffix == "attn.in_proj_weight" {
                 for (row, name) in ["q_proj", "k_proj", "v_proj"].into_iter().enumerate() {
-                    aliases.insert(format!("{prefix}self_attn_{name}"), (k, Some(row)));
+                    insert(format!("{prefix}self_attn_{name}"), (k, Some(row)))?;
                 }
             } else {
                 let target = match suffix {
@@ -237,10 +242,31 @@ pub(super) fn adapter_jobs<'a, 'b>(
                     "mlp.c_proj.weight" => "mlp_fc2",
                     _ => continue,
                 };
-                aliases.insert(format!("{prefix}{target}"), (k, None));
+                insert(format!("{prefix}{target}"), (k, None))?;
             }
         }
     }
+    Ok(aliases)
+}
+
+pub(super) fn adapter_jobs<'a, 'b>(
+    st: &SafeTensors<'a>,
+    ad: &SafeTensors<'b>,
+    strengths: (f32, f32),
+) -> Result<Vec<MergeJob<'a, 'b>>> {
+    adapter_jobs_with_aliases(st, ad, strengths, &checkpoint_aliases(st)?)
+}
+
+pub(super) fn adapter_jobs_with_aliases<'a, 'b>(
+    st: &SafeTensors<'a>,
+    ad: &SafeTensors<'b>,
+    strengths: (f32, f32),
+    aliases: &CheckpointAliases<'_>,
+) -> Result<Vec<MergeJob<'a, 'b>>> {
+    ensure!(
+        strengths.0.is_finite() && strengths.1.is_finite(),
+        "nonfinite strength"
+    );
     let names: std::collections::HashSet<_> = ad.names().into_iter().collect();
     let mut jobs = Vec::new();
     let mut used = std::collections::HashSet::new();
