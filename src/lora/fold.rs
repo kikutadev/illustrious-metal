@@ -1,8 +1,9 @@
 //! Exact Metal adapter folding and direct output consumption.
+use super::plan::MergeJob;
 use crate::gpu::Gpu;
 use crate::util::size;
 use anyhow::{bail, ensure, Result};
-use metal::Buffer;
+use metal::{Buffer, CommandBufferRef};
 use safetensors::tensor::TensorView;
 use safetensors::Dtype;
 
@@ -71,52 +72,92 @@ pub(super) fn fold_buffer(
     r: usize,
     s: f32,
 ) -> Result<()> {
-    if s == 0. {
-        return Ok(());
-    }
-    let len = o
-        .checked_mul(i)
-        .and_then(|n| n.checked_mul(2))
-        .ok_or_else(|| anyhow::anyhow!("weight span overflow"))?;
-    ensure!(
-        offset % 2 == 0
-            && offset
-                .checked_add(len)
-                .is_some_and(|end| end <= wb.length() as usize),
-        "invalid fold buffer span"
-    );
-    let half = dn.dtype() == Dtype::F16 && up.dtype() == Dtype::F16;
-    let (db, ub) = if half {
-        (g.data(dn.data()), g.data(up.data()))
-    } else {
-        (float_factor(g, dn)?, float_factor(g, up)?)
-    };
-    let p = [o as u32, i as u32, r as u32, s.to_bits()];
-    let rank_one = half && r == 1;
-    let tile = if half { 64 } else { 16 };
     let bad = g.data(&0u32.to_le_bytes());
-    g.run(|c| {
+    if let Some(job) = Prepared::new(g, wb, offset, dn, up, o, i, r, s)? {
+        g.run(|c| job.encode(g, c, wb, &bad))?;
+        finish(g, &bad)?;
+    }
+    Ok(())
+}
+
+struct Prepared {
+    down: Buffer,
+    up: Buffer,
+    offset: usize,
+    params: [u32; 4],
+    half: bool,
+}
+
+impl Prepared {
+    fn new(
+        g: &Gpu,
+        wb: &Buffer,
+        offset: usize,
+        dn: &TensorView,
+        up: &TensorView,
+        o: usize,
+        i: usize,
+        r: usize,
+        s: f32,
+    ) -> Result<Option<Self>> {
+        if s == 0. {
+            return Ok(None);
+        }
+        let len = o
+            .checked_mul(i)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| anyhow::anyhow!("weight span overflow"))?;
+        ensure!(
+            offset % 2 == 0
+                && offset
+                    .checked_add(len)
+                    .is_some_and(|end| end <= wb.length() as usize),
+            "invalid fold buffer span"
+        );
+        let half = dn.dtype() == Dtype::F16 && up.dtype() == Dtype::F16;
+        let (down, up) = if half {
+            (g.data(dn.data()), g.data(up.data()))
+        } else {
+            (float_factor(g, dn)?, float_factor(g, up)?)
+        };
+        Ok(Some(Self {
+            down,
+            up,
+            offset,
+            params: [o as u32, i as u32, r as u32, s.to_bits()],
+            half,
+        }))
+    }
+
+    fn encode(&self, g: &Gpu, c: &CommandBufferRef, wb: &Buffer, bad: &Buffer) {
+        let [o, i, r, _] = self.params;
+        let (o, i) = (o as usize, i as usize);
+        let rank_one = self.half && r == 1;
+        let tile = if self.half { 64 } else { 16 };
         g.encode_offsets(
             c,
             if rank_one {
                 "lora_merge_rank1"
-            } else if half {
+            } else if self.half {
                 "lora_merge"
             } else {
                 "lora_merge_float"
             },
-            &[&ub, &db, wb, &bad],
-            &[0, 0, offset, 0],
-            &p,
+            &[&self.up, &self.down, wb, bad],
+            &[0, 0, self.offset, 0],
+            &self.params,
             if rank_one {
                 size(i.div_ceil(256), o)
             } else {
                 size(i.div_ceil(tile), o.div_ceil(tile))
             },
-            if half && !rank_one { 128 } else { 256 },
+            if self.half && !rank_one { 128 } else { 256 },
             true,
-        )
-    })?;
+        );
+    }
+}
+
+fn finish(g: &Gpu, bad: &Buffer) -> Result<()> {
     g.flush()?;
     ensure!(
         unsafe { *bad.contents().cast::<u32>() } == 0,
@@ -125,9 +166,86 @@ pub(super) fn fold_buffer(
     Ok(())
 }
 
+/// Ordered adapters on one weight, with at most four factor pairs resident
+/// per submission. Each dispatch still rounds to FP16 before the next reads.
+pub(super) fn fold_jobs(
+    g: &Gpu,
+    wb: &Buffer,
+    base: &[u8],
+    jobs: &[(usize, MergeJob<'_, '_>)],
+) -> Result<()> {
+    let bad = g.data(&0u32.to_le_bytes());
+    for chunk in jobs.chunks(4) {
+        let mut prepared = Vec::with_capacity(chunk.len());
+        for (_, job) in chunk {
+            let offset = (job.w.data().as_ptr() as usize)
+                .checked_sub(base.as_ptr() as usize)
+                .ok_or_else(|| anyhow::anyhow!("invalid fold offset"))?;
+            if let Some(p) =
+                Prepared::new(g, wb, offset, &job.dn, &job.up, job.o, job.i, job.r, job.s)?
+            {
+                prepared.push(p);
+            }
+        }
+        if !prepared.is_empty() {
+            g.run(|c| {
+                for p in &prepared {
+                    p.encode(g, c, wb, &bad);
+                }
+            })?;
+            finish(g, &bad)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ordered_fold_batch_matches_single_dispatches() -> Result<()> {
+        for shared_encoder in [false, true] {
+            let g = Gpu::new(crate::gpu::GpuConfig {
+                shared_encoder,
+                dependency_barriers: shared_encoder,
+                ..Default::default()
+            })?;
+            let base = vec![0u8; 5 * 7 * 2];
+            let dn = (0..3 * 7)
+                .flat_map(|_| half::f16::from_f32(0.3).to_bits().to_le_bytes())
+                .collect::<Vec<_>>();
+            let up = (0..5 * 3)
+                .flat_map(|_| half::f16::from_f32(-0.2).to_bits().to_le_bytes())
+                .collect::<Vec<_>>();
+            let reference = g.data(&base);
+            let batched = g.data(&base);
+            let mut jobs = Vec::new();
+            for (index, s) in [0.35, -0.7, 0.13, 1., -0.29, 0.9].into_iter().enumerate() {
+                let dn = TensorView::new(Dtype::F16, vec![3, 7], &dn)?;
+                let up = TensorView::new(Dtype::F16, vec![5, 3], &up)?;
+                fold_buffer(&g, &reference, 0, &dn, &up, 5, 7, 3, s)?;
+                jobs.push((
+                    index,
+                    MergeJob {
+                        key: "test".into(),
+                        w: TensorView::new(Dtype::F16, vec![5, 7], &base)?,
+                        dn,
+                        up,
+                        o: 5,
+                        i: 7,
+                        r: 3,
+                        s,
+                    },
+                ));
+            }
+            fold_jobs(&g, &batched, &base, &jobs)?;
+            let read = |b: &Buffer| unsafe {
+                std::slice::from_raw_parts(b.contents().cast::<u8>(), base.len()).to_vec()
+            };
+            assert_eq!(read(&reference), read(&batched));
+        }
+        Ok(())
+    }
     #[test]
     fn all_fold_kernels_reject_stored_half_overflow() -> Result<()> {
         let g = Gpu::new(crate::gpu::GpuConfig::default())?;

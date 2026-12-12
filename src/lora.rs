@@ -17,7 +17,9 @@ use std::time::Instant;
 
 mod fold;
 mod plan;
-use fold::{fold_buffer, fold_weight};
+#[cfg(test)]
+use fold::fold_buffer;
+use fold::{fold_jobs, fold_weight};
 #[cfg(test)]
 use plan::{adapter_alias, alias, scale};
 use plan::{adapter_jobs, adapter_jobs_with_aliases, checkpoint_aliases, MergeJob};
@@ -117,18 +119,8 @@ pub(crate) fn fold_adapters(
                 .context("overlay too large")?;
             objc::rc::autoreleasepool(|| -> Result<()> {
                 let buffer = load(full.data())?;
-                for (index, job) in &jobs {
-                    let offset = job.w.data().as_ptr() as usize - full.data().as_ptr() as usize;
-                    fold_buffer(
-                        g, &buffer, offset, &job.dn, &job.up, job.o, job.i, job.r, job.s,
-                    )
-                    .with_context(|| {
-                        format!(
-                            "fold adapter {}, target {}, shape {}x{}, rank {}",
-                            specs[*index].0, key, job.o, job.i, job.r
-                        )
-                    })?;
-                }
+                fold_jobs(g, &buffer, full.data(), &jobs)
+                    .with_context(|| format!("fold stacked adapters, target {key}"))?;
                 // Only the final rounded tensor is written. Untouched slices
                 // still contain the original checkpoint words.
                 let raw = unsafe {

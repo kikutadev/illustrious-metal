@@ -13,7 +13,7 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 
 ## Current pass: native LoRA folding and validation
 
-Reduce per-adapter Metal submission overhead by folding all jobs for a single target in order in one command batch; preserve FP16 rounding after each operation and sticky finite validation. Compare two real stacked LoRAs against the previous engine. Stock is read-only; artwork remains local.
+Ordered folding now prepares at most four factor pairs per command batch for the same weight, preserving FP16 rounding between dispatches and sticky nonfinite validation. Six ordered synthetic folds matched independent dispatches exactly with both ordinary and shared encoder configurations. 64 Rust tests passed; real two-adapter ABBA and standard/native two-LoRA artwork qualification queued. No speed claim until the real benchmark completes. Stock is read-only; all new images remain local.
 
 ## Current pass: fold validation on Metal and adapter qualification
 
