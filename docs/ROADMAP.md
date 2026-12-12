@@ -11,9 +11,13 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - Publish original artwork only after the owner has explicitly marked that exact image Like in Stock. AI scores, technical success and absence of a rejection are not approval. Keep all other candidates local. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
+## Current pass: fewer adapter copies and normal checkout qualification
+
+Expand mixed precision LoRA factors directly in shared Metal storage instead of intermediate CPU vectors. Expose the bounded optional prefetch policy on the normal checkpoint node, keeping the default unchanged. Exercise actual repository-root installs and real standard LoRA graphs across all three engines. Keep new test artwork local; Stock is read-only.
+
 ## Current pass: source-aware weight prefetch
 
-The direct-read trace currently excludes the entire folded LoRA overlay. Learn exact ranges from both immutable source files in one bounded queue; discriminate identical offsets by source, preserve cache admission, and verify real LoRA predictor outputs and timing against the previous binary. Keep the default prefetch policy unchanged until measured. Independently bind MODEL to checkpoint, executable and explicit LoRA file identities at load time; reject stale sampling after replacement. Implemented dual-source trace/worker, exact same-offset source isolation test, 61 Rust tests, 26 Python tests, and actual checkpoint native VAE socket test. Real ABBA comparison queued; no speed claim.
+The direct-read trace currently excludes the entire folded LoRA overlay. Learn exact ranges from both immutable source files in one bounded queue; discriminate identical offsets by source, preserve cache admission, and verify real LoRA predictor outputs and timing against the previous binary. Keep the default prefetch policy unchanged until measured. Independently bind MODEL to checkpoint, executable and explicit LoRA file identities at load time; reject stale sampling after replacement. Implemented dual-source trace/worker, exact same-offset source isolation test, 61 Rust tests, 26 Python tests, and actual checkpoint native VAE socket test. Real 384×512 WAI v17 Detail Tweaker IL v3 ABBA: all 24 predictions exact; direct reads 27.81→9.43 GB, prefetch reads 3.49→21.88 GB. Before 3.880/2.735 s, after 3.406/2.864 s; no stable speed claim.
 
 ## Current pass: interruptible native predictor pipe writes
 
