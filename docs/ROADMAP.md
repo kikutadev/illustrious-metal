@@ -1,6 +1,6 @@
 # Roadmap / release gates
 
-Goal: create beautiful high-resolution character illustrations with the fastest practical native Apple Silicon workflow. Keep the character central. Optimize quality-preserving latency first, then memory; test approximations separately. Do not trade away the ability to control image composition and details. No MLX dependency in native inference.
+Goal: create beautiful character illustrations with the fastest practical native Apple Silicon workflow at model-appropriate resolutions. Keep the character central. Prioritize quality-qualified native sizes (e.g. 768×1024, 1024×1024 and comparable SDXL aspect-ratio buckets); do not pursue oversized native generation as a goal merely because it runs. The owner has rejected the quality of oversized output. Preserve existing large-image decode support and transferable memory improvements, but deprioritize further oversized-generation benchmarks and optimization. Judge art with normal production step counts and actual images, not four-step parity or random-latent VAE tests. Optimize quality-preserving latency first, then memory; test approximations separately. Do not trade away the ability to control image composition and details. No MLX dependency in native inference.
 
 ## Current pass: composable adapter deltas and VAE qualification
 
@@ -21,7 +21,7 @@ M1 Max, WAI v17, deterministic identical inputs, baseline b72bd0c vs candidate; 
 
 All corresponding FP32 RGB/latent outputs bit-identical. Full render: gallery-rain profile, seed 931277, CFG 4.5, four DPM++ 2M Karras steps, Color Slider 0.5 / CLIP 0; exact PNG c98038f467f09aca5cb14afe2ef6db60fcbc7d36afb514a63fde07e803e56e51 and latent 16ae0724fd565db8c30559f35d5f7216a682693a81647ade6bfdf6a418aab3a2. Decode-only 2048×2048 saves 1055653888 B (~1.0 GiB, 10.84%); no 2048×2048 full diffusion claim. Encode batch max RSS 214679552/214614016 B baseline vs 63553536/64208896 B candidate; process peak physical footprint 1127400360/1046135768 vs 889062216/890569544 B. Candidate staging buffer 4718592 B independent of batch count. An earlier one-pair encode comparison was 4.724 vs 5.520 s, so no blanket speedup claim. Reproduce with `scripts/check-vae-peak.py` and `scripts/check-render-builds.py`; technical outputs automatically removed.
 
-Next: factorized LoKr, Tucker LoHa and advanced CLIP validation; reduce high-resolution attention/FFN traffic without changing output; longer multi-checkpoint full renders and real advanced adapter art regression. The present default changes improve measured memory; speed gains are not established.
+Next: factorized LoKr, Tucker LoHa and advanced CLIP validation; reduce attention/FFN traffic at quality-qualified native resolutions without changing output; normal-step multi-checkpoint renders and real advanced adapter art regression. The oversized and four-step measurements above are historical engineering evidence, not quality qualification. The present default changes improve measured memory; speed gains are not established.
 
 ## Current pass: generalized convolution adapter folding and high-resolution memory
 
