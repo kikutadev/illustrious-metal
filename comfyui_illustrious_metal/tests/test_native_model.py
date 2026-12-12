@@ -196,8 +196,22 @@ class NativeModelTests(unittest.TestCase):
             self.assertEqual([s for _,s in result.applied],[.25,.7])
             with self.assertRaisesRegex(ValueError,"finite"):
                 adapters.apply_clip_loras(original,[("bad",.5,float("nan"))])
+            # An incomplete pair, extra alpha, or two aliases for one
+            # destination must fail before any CLIP patch is applied.
+            good=dict(tensors)
+            for invalid in (
+                {te+".lora_down.weight":2},
+                {**good,te+"_orphan.alpha":1},
+                {**good,"text_encoder.text_model.encoder.layers.0.mlp.fc1.lora_A.weight":2,
+                 "text_encoder.text_model.encoder.layers.0.mlp.fc1.lora_B.weight":1},
+            ):
+                tensors.clear(); tensors.update(invalid)
+                with self.assertRaises(ValueError):
+                    adapters.apply_clip_loras(original,[("bad",.5,.25)])
+                self.assertEqual(original.applied,())
+            tensors.clear(); tensors.update(good)
             comfy.lora.model_lora_keys_clip=lambda *a:{}
-            with self.assertRaisesRegex(ValueError,"Unsupported CLIP"):
+            with self.assertRaisesRegex(ValueError,"Unmapped native SDXL"):
                 adapters.apply_clip_loras(original,[("bad",.5,.25)])
 
     def test_control_lora_memory_reservation_is_scoped(self):

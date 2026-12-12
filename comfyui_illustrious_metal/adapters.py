@@ -203,33 +203,18 @@ def apply_clip_loras(clip, loras):
         if strength == 0:
             continue
         tensors = utils.load_torch_file(str(path), safe_load=True)
-        text = {}
-        suffixes=tuple((suffix,canonical) for pair in PAIR_SUFFIXES
-                       for suffix,canonical in zip(pair,(".lora_down.weight",".lora_up.weight")))+((".alpha",".alpha"),)
-        for key, value in tensors.items():
-            normalized = key.removeprefix("base_model.model.")
-            dotted=normalized.startswith(("text_encoder.", "text_encoder_2."))
-            if not dotted and not normalized.startswith(("lora_te1_","lora_te2_")):
-                continue
-            for suffix, canonical in suffixes:
-                if normalized.endswith(suffix):
-                    stem=normalized[:-len(suffix)]
-                    if dotted:
-                        prefix, _, rest=stem.partition(".")
-                        rest=rest.removeprefix("base_model.model.")
-                        stem=("lora_te1_" if prefix=="text_encoder" else "lora_te2_")+rest.replace(".","_")
-                    normalized=stem+canonical
-                    break
-            else:
-                raise ValueError("Unsupported CLIP LoRA tensor")
-            if normalized in text:
-                raise ValueError("Duplicate CLIP LoRA tensor")
-            text[normalized]=value
+        # Only text factors belong to this path. Use the same pair and
+        # destination validation as the ordinary ComfyUI loader.
+        text = {
+            key: value for key, value in tensors.items()
+            if key.removeprefix("base_model.model.").startswith(
+                ("text_encoder.", "text_encoder_2.", "lora_te1_", "lora_te2_"))
+        }
         if not text:
             continue
-        stems = {k.split(".", 1)[0] for k in text}
-        if any(stem not in key_map for stem in stems):
-            raise ValueError("Unsupported CLIP LoRA target")
+        text = normalize_adapter(text, {}, key_map, include_clip=True)
+        stems = {k.removesuffix(".lora_down.weight") for k in text
+                 if k.endswith(".lora_down.weight")}
         patches = lora.load_lora(text, key_map)
         if set(patches) != {key_map[stem] for stem in stems}:
             raise ValueError("Incomplete CLIP LoRA mapping")
