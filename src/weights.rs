@@ -229,20 +229,11 @@ impl<'a> WeightStore<'a> {
     // storage. No second user-space copy and no alignment constraint on file offset.
     // Small tensors retain the mmap copy path to avoid per-tensor syscall overhead.
     pub(crate) fn weight_data(&self, src: &[u8]) -> Result<Buffer> {
-        if let Some((file, offset)) = self.file_source(src) {
-            // The checkpoint is the only learned prefetch source. A modified
-            // overlay must never be mistaken for its original tensor range.
-            let overlay = self
-                .adapter_overlay
-                .as_ref()
-                .and_then(|a| a.source(src))
-                .is_some();
-            if !overlay {
-                if let Some(ref prefetch) = self.weight_prefetch {
-                    if let Some(b) = prefetch.borrow_mut().get(offset, src.len())? {
-                        self.g.sample();
-                        return Ok(b);
-                    }
+        if let Some((source, file, offset)) = self.file_source(src) {
+            if let Some(ref prefetch) = self.weight_prefetch {
+                if let Some(b) = prefetch.borrow_mut().get(source, offset, src.len())? {
+                    self.g.sample();
+                    return Ok(b);
                 }
             }
             let start = Instant::now();
@@ -270,16 +261,20 @@ impl<'a> WeightStore<'a> {
             .set(self.weight_copy_bytes.get() + src.len() as u64);
         Ok(b)
     }
-    fn file_source(&self, src: &[u8]) -> Option<(&fs::File, u64)> {
+    fn file_source(&self, src: &[u8]) -> Option<(weight_io::Source, &fs::File, u64)> {
         let (file, mapping) = self.weight_file?;
         if src.len() < 1024 * 1024 {
             return None;
         }
-        if let Some(source) = self.adapter_overlay.as_ref().and_then(|a| a.source(src)) {
-            return Some(source);
+        if let Some((file, offset)) = self.adapter_overlay.as_ref().and_then(|a| a.source(src)) {
+            return Some((weight_io::Source::Overlay, file, offset));
         }
         let offset = (src.as_ptr() as usize).checked_sub(mapping.as_ptr() as usize)?;
-        (offset.checked_add(src.len())? <= mapping.len()).then_some((file, offset as u64))
+        (offset.checked_add(src.len())? <= mapping.len()).then_some((
+            weight_io::Source::Checkpoint,
+            file,
+            offset as u64,
+        ))
     }
     pub(crate) fn fp16(&self, name: &str) -> Result<TensorView<'_>> {
         let t = self.st.tensor(name).with_context(|| name.to_owned())?;
@@ -338,8 +333,12 @@ impl<'a> WeightStore<'a> {
     pub(crate) fn begin_step(&self) -> Result<()> {
         if let Some(p) = &self.weight_prefetch {
             let (file, _) = self.weight_file.context("prefetch file")?;
-            p.borrow_mut()
-                .begin(file, self.g.device(), self.weight_reader.clone())?;
+            p.borrow_mut().begin(
+                file,
+                self.adapter_overlay.as_ref().and_then(|a| a.file()),
+                self.g.device(),
+                self.weight_reader.clone(),
+            )?;
         }
         Ok(())
     }

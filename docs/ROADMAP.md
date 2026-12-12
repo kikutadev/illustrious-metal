@@ -13,7 +13,7 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 
 ## Current pass: source-aware weight prefetch
 
-The direct-read trace currently excludes the entire folded LoRA overlay. Learn exact ranges from both immutable source files in one bounded queue; discriminate identical offsets by source, preserve cache admission, and verify real LoRA predictor outputs and timing against the previous binary. Keep the default prefetch policy unchanged until measured.
+The direct-read trace currently excludes the entire folded LoRA overlay. Learn exact ranges from both immutable source files in one bounded queue; discriminate identical offsets by source, preserve cache admission, and verify real LoRA predictor outputs and timing against the previous binary. Keep the default prefetch policy unchanged until measured. Independently bind MODEL to checkpoint, executable and explicit LoRA file identities at load time; reject stale sampling after replacement. Implemented dual-source trace/worker, exact same-offset source isolation test, 61 Rust tests, 26 Python tests, and actual checkpoint native VAE socket test. Real ABBA comparison queued; no speed claim.
 
 ## Current pass: interruptible native predictor pipe writes
 

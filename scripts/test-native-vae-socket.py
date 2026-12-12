@@ -10,7 +10,7 @@ comfy.options.enable_args_parsing()
 import torch,numpy as np,nodes
 from comfyui_illustrious_metal import checkpoint,render_client
 from comfyui_illustrious_metal.nodes import NativeVAE
-model,clip,vae=checkpoint.load_native_checkpoint(str(ckpt),["unused"],[],native_vae=True)
+model,clip,vae=checkpoint.load_native_checkpoint(str(ckpt),[str(Path(__file__).resolve().parents[1]/"target/release/illustrious-metal")],[],native_vae=True)
 assert isinstance(vae,NativeVAE) and not list(model.model.diffusion_model.parameters()) and clip is not None
 pixels=torch.full((2,256,256,3),.25)
 latent=torch.arange(2*4*32*32,dtype=torch.float32).reshape(2,4,32,32)/8192

@@ -56,12 +56,18 @@ mod tests {
     fn cached_reads_removed_from_next_step_trace() {
         let mut p = Prefetch::new(4096);
         p.recording = true;
-        assert!(p.get(0, 1024).unwrap().is_none());
+        assert!(p.get(Source::Checkpoint, 0, 1024).unwrap().is_none());
         let mark = p.trace_len();
-        assert!(p.get(1024, 2048).unwrap().is_none());
+        assert!(p.get(Source::Checkpoint, 1024, 2048).unwrap().is_none());
         p.forget_since(mark);
-        assert!(p.get(3072, 512).unwrap().is_none());
-        assert_eq!(p.trace, vec![(0, 1024), (3072, 512)]);
+        assert!(p.get(Source::Checkpoint, 3072, 512).unwrap().is_none());
+        assert_eq!(
+            p.trace,
+            vec![
+                (Source::Checkpoint, 0, 1024),
+                (Source::Checkpoint, 3072, 512)
+            ]
+        );
     }
     #[test]
     fn prefetch_reorders_with_exact_span_matching_and_stops() {
@@ -70,13 +76,13 @@ mod tests {
         };
         let file = File::open(std::env::current_exe().unwrap()).unwrap();
         let mut p = Prefetch::new(8192);
-        p.begin(&file, &device, None).unwrap();
-        assert!(p.get(7, 4096).unwrap().is_none());
-        assert!(p.get(8199, 4096).unwrap().is_none());
+        p.begin(&file, None, &device, None).unwrap();
+        assert!(p.get(Source::Checkpoint, 7, 4096).unwrap().is_none());
+        assert!(p.get(Source::Checkpoint, 8199, 4096).unwrap().is_none());
         p.finish().unwrap();
-        p.begin(&file, &device, None).unwrap();
-        assert!(p.get(20001, 4096).unwrap().is_none());
-        let b = p.get(8199, 4096).unwrap().unwrap();
+        p.begin(&file, None, &device, None).unwrap();
+        assert!(p.get(Source::Checkpoint, 20001, 4096).unwrap().is_none());
+        let b = p.get(Source::Checkpoint, 8199, 4096).unwrap().unwrap();
         let mut expected = vec![0u8; 4096];
         file.read_exact_at(&mut expected, 8199).unwrap();
         assert_eq!(
@@ -86,8 +92,41 @@ mod tests {
         assert_eq!(p.skipped, 1);
         assert_eq!(p.hits, 1);
         p.finish().unwrap();
-        p.begin(&file, &device, None).unwrap();
+        p.begin(&file, None, &device, None).unwrap();
         p.finish().unwrap(); // cancellation while sender may be blocked
+    }
+    #[test]
+    fn exact_sources_do_not_alias_at_the_same_offset() -> AnyResult<()> {
+        use std::io::Write;
+        let Some(device) = Device::system_default() else {
+            return Ok(());
+        };
+        let mut base = tempfile::tempfile()?;
+        let mut overlay = tempfile::tempfile()?;
+        base.write_all(&[0x35; 4096])?;
+        overlay.write_all(&[0x91; 4096])?;
+        let mut p = Prefetch::new(8192);
+        p.begin(&base, Some(&overlay), &device, None)?;
+        for source in [Source::Checkpoint, Source::Overlay, Source::Checkpoint] {
+            assert!(p.get(source, 0, 4096)?.is_none());
+        }
+        p.finish()?;
+        p.begin(&base, Some(&overlay), &device, None)?;
+        for (source, byte) in [
+            (Source::Checkpoint, 0x35),
+            (Source::Overlay, 0x91),
+            (Source::Checkpoint, 0x35),
+        ] {
+            let b = p.get(source, 0, 4096)?.unwrap();
+            assert!(
+                unsafe { std::slice::from_raw_parts(b.contents().cast::<u8>(), 4096) }
+                    .iter()
+                    .all(|&v| v == byte)
+            );
+        }
+        p.finish()?;
+        assert_eq!(p.hits, 3);
+        Ok(())
     }
     #[test]
     fn reads_disjoint_chunks_and_reports_eof() {
@@ -109,7 +148,12 @@ mod tests {
     }
 }
 
-type Span = (u64, usize);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    Checkpoint,
+    Overlay,
+}
+type Span = (Source, u64, usize);
 type Loaded = io::Result<Buffer>;
 
 // Learn only exact file ranges, never tensor semantics. At most budget bytes
@@ -148,6 +192,7 @@ impl Prefetch {
     pub fn begin(
         &mut self,
         file: &File,
+        overlay: Option<&File>,
         device: &Device,
         reader: Option<Arc<ParallelReader>>,
     ) -> AnyResult<()> {
@@ -155,7 +200,7 @@ impl Prefetch {
         self.recording = true;
         self.order = std::mem::take(&mut self.trace);
         self.cursor = 0;
-        let largest = self.order.iter().map(|s| s.1).max().unwrap_or(0);
+        let largest = self.order.iter().map(|s| s.2).max().unwrap_or(0);
         if largest == 0 {
             return Ok(());
         }
@@ -163,14 +208,24 @@ impl Prefetch {
         let slots = (self.budget / largest).saturating_sub(1).min(16);
         let (tx, rx) = mpsc::sync_channel(slots);
         let file = file.try_clone()?;
+        let overlay = overlay.map(File::try_clone).transpose()?;
         let device = device.clone();
         let order = self.order.clone();
         let peak = self.sampled_peak.clone();
         let worker = std::thread::Builder::new()
             .name("weight-prefetch".into())
             .spawn(move || {
-                for (offset, len) in order {
+                for (source, offset, len) in order {
                     let loaded = objc::rc::autoreleasepool(|| {
+                        let file = match source {
+                            Source::Checkpoint => &file,
+                            Source::Overlay => overlay.as_ref().ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "missing overlay source",
+                                )
+                            })?,
+                        };
                         let b =
                             device.new_buffer(len as u64, MTLResourceOptions::StorageModeShared);
                         peak.fetch_max(device.current_allocated_size(), Ordering::Relaxed);
@@ -179,7 +234,7 @@ impl Prefetch {
                             std::slice::from_raw_parts_mut(b.contents().cast::<u8>(), len)
                         };
                         if let Some(ref reader) = reader {
-                            reader.read(&file, dst, offset)?;
+                            reader.read(file, dst, offset)?;
                         } else {
                             file.read_exact_at(dst, offset)?;
                         }
@@ -194,11 +249,11 @@ impl Prefetch {
         self.worker = Some(worker);
         Ok(())
     }
-    pub fn get(&mut self, offset: u64, len: usize) -> AnyResult<Option<Buffer>> {
+    pub fn get(&mut self, source: Source, offset: u64, len: usize) -> AnyResult<Option<Buffer>> {
         if !self.recording || len > self.budget {
             return Ok(None);
         }
-        let span = (offset, len);
+        let span = (source, offset, len);
         self.trace.push(span);
         let Some(rx) = self.rx.as_ref() else {
             return Ok(None);

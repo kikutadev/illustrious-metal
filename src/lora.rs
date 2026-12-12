@@ -42,6 +42,9 @@ impl AdapterOverlay {
             None
         }
     }
+    pub(crate) fn file(&self) -> Option<&fs::File> {
+        self.file.as_ref()
+    }
     pub(crate) fn bytes(&self) -> usize {
         self.mapping.as_ref().map_or(0, |m| m.len())
     }

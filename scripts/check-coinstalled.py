@@ -18,12 +18,12 @@ from comfy import lora,sd,model_patcher
 from types import SimpleNamespace
 import torch
 from safetensors.torch import save_file,load_file
-from comfyui_illustrious_metal import checkpoint,adapters as il
+from comfyui_illustrious_metal import checkpoint,adapters,render_client as il
 from comfyui_anima_metal import native_model as an_model,adapters as an
 from comfyui_p_image_metal import native_model as pi_model,adapters as pi
 original_keys,original_loader=lora.model_lora_keys_unet,sd.load_lora_for_models
 models=[
-    checkpoint.load_native_checkpoint(str(args.sdxl.resolve()),["unused"],[],None)[0],
+    checkpoint.load_native_checkpoint(str(args.sdxl.resolve()),[str(Path(__file__).resolve().parents[1]/"target/release/illustrious-metal")],[],None)[0],
     an_model.load_model(str(args.anima_checkpoint.resolve()),()),
     pi_model.load_model("q4-fast",str(args.p_image_models.resolve()),()),
 ]

@@ -41,11 +41,23 @@ def _check_model(patcher, checkpoint, wrapped=False):
         raise ValueError("Injected or additional MODELs are unsupported")
 
 
+def source_identity(checkpoint, command):
+    paths=[checkpoint,command[0]]
+    paths.extend(command[i+1] for i,flag in enumerate(command[:-1]) if flag=="--lora")
+    result=[]
+    for path in paths:
+        resolved=Path(path).resolve(strict=True)
+        stat=resolved.stat()
+        result.append((str(resolved),stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns))
+    return tuple(result)
+
+
 def wrap_model(model, checkpoint, command):
     from comfy.patcher_extension import WrappersMP
     _check_model(model,checkpoint)
     patched = model.clone()
     command = tuple(command)
+    identity=source_identity(checkpoint,command)
     lock = Lock()
     active = None
 
@@ -53,6 +65,8 @@ def wrap_model(model, checkpoint, command):
         nonlocal active
         patcher=executor.class_obj.model_patcher
         _check_model(patcher,checkpoint,wrapped=True)
+        if source_identity(checkpoint,command)!=identity:
+            raise ValueError("Illustrious MODEL files changed; reload MODEL")
         if not lock.acquire(blocking=False):
             raise RuntimeError("Concurrent Illustrious Metal sampling is unsupported")
         try:

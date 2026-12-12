@@ -44,7 +44,7 @@ class NativeModelTests(unittest.TestCase):
             def get_attachment(self,key):
                 return None
         kinds=types.SimpleNamespace(OUTER_SAMPLE="outer",DIFFUSION_MODEL="diffusion")
-        with patch.dict(sys.modules,{"comfy.patcher_extension":types.SimpleNamespace(WrappersMP=kinds)}), patch.object(native_model,"_check_model"):
+        with patch.dict(sys.modules,{"comfy.patcher_extension":types.SimpleNamespace(WrappersMP=kinds)}), patch.object(native_model,"_check_model"), patch.object(native_model,"source_identity",return_value=("same",)):
             model=native_model.wrap_model(Patcher(),"checkpoint",[sys.executable,"-c",ECHO])
         outer=model.wrappers["outer"]
         diffusion=model.wrappers["diffusion"]
@@ -57,7 +57,7 @@ class NativeModelTests(unittest.TestCase):
             def __call__(self,*args,**kwargs):
                 return diffusion(None,x,times,ctx,adm)
         executor=Executor()
-        with patch.object(native_model,"_check_model"):
+        with patch.object(native_model,"_check_model"), patch.object(native_model,"source_identity",return_value=("same",)):
             with self.assertRaisesRegex(RuntimeError,"active sampling session"):
                 diffusion(None,x,times,ctx,adm)
             class Failing(Executor):
@@ -68,6 +68,9 @@ class NativeModelTests(unittest.TestCase):
             self_test=self
             with self.assertRaisesRegex(RuntimeError,"interrupted test"):
                 outer(Failing())
+            with patch.object(native_model,"source_identity",return_value=("changed",)):
+                with self.assertRaisesRegex(ValueError,"reload MODEL"):
+                    outer(executor)
             for _ in range(2):
                 self.assertTrue(torch.equal(outer(executor),x))
             with self.assertRaisesRegex(RuntimeError,"active sampling session"):

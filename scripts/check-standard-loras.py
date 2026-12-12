@@ -17,8 +17,8 @@ sys.path[:0]=[str(a.comfy.resolve()),str(Path(__file__).resolve().parents[1])]
 import comfy.options
 comfy.options.enable_args_parsing()
 from comfy import sd,lora
-from comfyui_illustrious_metal import checkpoint,adapters
-model,clip,vae=checkpoint.load_native_checkpoint(str(a.checkpoint.resolve()),["unused"],[],None)
+from comfyui_illustrious_metal import checkpoint,adapters,render_client
+model,clip,vae=checkpoint.load_native_checkpoint(str(a.checkpoint.resolve()),[str(Path(__file__).resolve().parents[1]/"target/release/illustrious-metal")],[],None)
 unet=lora.model_lora_keys_unet(model.model,{})
 text=lora.model_lora_keys_clip(clip.cond_stage_model,{})
 for path in a.files:
