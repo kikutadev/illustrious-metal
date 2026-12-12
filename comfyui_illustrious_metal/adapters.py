@@ -96,7 +96,12 @@ def normalize_adapter(weights,unet,clip,include_clip):
             if up_name not in weights:raise ValueError("Missing SDXL LoRA up factor: "+stem)
             used.update((key,up_name))
             alpha=stem+".alpha"
-            if alpha in weights:used.add(alpha)
+            if alpha in weights:
+                value_alpha=weights[alpha]
+                if (not isinstance(value_alpha,torch.Tensor) or value_alpha.numel()!=1
+                        or value_alpha.is_complex() or not math.isfinite(float(value_alpha.item()))):
+                    raise ValueError("Invalid SDXL LoRA alpha: "+stem)
+                used.add(alpha)
             if scope=="model" or include_clip:
                 out[alias+".lora_down.weight"]=value
                 out[alias+".lora_up.weight"]=weights[up_name]
@@ -105,6 +110,26 @@ def normalize_adapter(weights,unet,clip,include_clip):
     if not destinations or used!=set(weights):
         raise ValueError("Unsupported or orphan SDXL LoRA tensors")
     return out
+
+
+def validate_text_factors(weights, clip, key_map, model_keys=()):
+    """Validate ordinary CLIP matrix patches before Comfy's deferred weight merge."""
+    stems=[k.removesuffix(".lora_down.weight") for k in weights
+           if k.endswith(".lora_down.weight") and k.removesuffix(".lora_down.weight") not in model_keys]
+    if not stems:
+        return
+    state=clip.cond_stage_model.state_dict()
+    for stem in stems:
+        target=key_map[stem]
+        base=state.get(target)
+        down=weights[stem+".lora_down.weight"]
+        up=weights[stem+".lora_up.weight"]
+        if (base is None or base.ndim!=2 or down.ndim!=2 or up.ndim!=2
+                or down.shape[0]<=0 or down.shape[1]!=base.shape[1]
+                or tuple(up.shape)!=(base.shape[0],down.shape[0])):
+            raise ValueError("Unsupported native CLIP LoRA shape: "+stem)
+        if any(v.dtype not in (torch.float16,torch.bfloat16,torch.float32) for v in (down,up)):
+            raise ValueError("Unsupported native CLIP LoRA dtype: "+stem)
 
 
 def install_strict_loader():
@@ -118,6 +143,10 @@ def install_strict_loader():
             text=(lora_api.model_lora_keys_clip(clip.cond_stage_model,{}) if clip is not None
                   else model.model.native_clip_aliases)
             lora=normalize_adapter(lora,unet,text,clip is not None)
+            if clip is not None:
+                if not math.isfinite(strength_clip) or abs(strength_clip)>3:
+                    raise ValueError("CLIP LoRA strength must be finite and between -3 and 3")
+                validate_text_factors(lora,clip,text,unet)
         return original(model,clip,lora,strength_model,strength_clip,*args,**kwargs)
     load._illustrious_native_strict=True
     sd.load_lora_for_models=load
@@ -213,6 +242,7 @@ def apply_clip_loras(clip, loras):
         if not text:
             continue
         text = normalize_adapter(text, {}, key_map, include_clip=True)
+        validate_text_factors(text,clip,key_map)
         stems = {k.removesuffix(".lora_down.weight") for k in text
                  if k.endswith(".lora_down.weight")}
         patches = lora.load_lora(text, key_map)

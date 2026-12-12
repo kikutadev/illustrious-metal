@@ -176,14 +176,14 @@ class NativeModelTests(unittest.TestCase):
 
     def test_clip_lora_chain_zero_independent_strength_and_missing_target(self):
         class Clip:
-            cond_stage_model=object()
+            cond_stage_model=types.SimpleNamespace(state_dict=lambda:{"clip_l.weight":torch.zeros(2,3)})
             def __init__(self,applied=()): self.applied=applied
             def clone(self): return Clip(self.applied)
             def add_patches(self,patches,strength):
                 self.applied+=((patches,strength),)
                 return list(patches)
         te="lora_te1_text_model_encoder_layers_0_mlp_fc1"
-        tensors={te+".lora_up.weight":1,te+".lora_down.weight":2,"lora_unet_example.lora_up.weight":3}
+        tensors={te+".lora_up.weight":torch.ones(2,1),te+".lora_down.weight":torch.ones(1,3),"lora_unet_example.lora_up.weight":3}
         def mapped(data,key_map):
             self.assertTrue(all(k.startswith(te+".") for k in data))
             return {"clip_l.weight":7}
@@ -201,6 +201,10 @@ class NativeModelTests(unittest.TestCase):
             good=dict(tensors)
             for invalid in (
                 {te+".lora_down.weight":2},
+                {**good,te+".lora_down.weight":torch.ones(1,4)},
+                {**good,te+".lora_up.weight":torch.ones(2,1,dtype=torch.int8)},
+                {**good,te+".alpha":torch.tensor(float("nan"))},
+                {**good,te+".alpha":torch.ones(2)},
                 {**good,te+"_orphan.alpha":1},
                 {**good,"text_encoder.text_model.encoder.layers.0.mlp.fc1.lora_A.weight":2,
                  "text_encoder.text_model.encoder.layers.0.mlp.fc1.lora_B.weight":1},
