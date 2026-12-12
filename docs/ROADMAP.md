@@ -13,7 +13,7 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 
 ## Current pass: interruptible native predictor pipe writes
 
-Ensure a full child input pipe never blocks the ComfyUI sampling thread past an interrupt check. Use nonblocking descriptors, bounded select loops and explicit handling of transient EAGAIN. Verify a child that stops reading mid-frame can be cancelled and reaped, with session state reset. Apply the same fix independently to Anima and P-Image.
+Ensure a full child input pipe never blocks the ComfyUI sampling thread past an interrupt check. Use nonblocking descriptors, bounded select loops and explicit handling of transient EAGAIN. Verified real 8 MiB stalled pipe interruption, child reaping and session reset. Nonblocking read/write with EAGAIN retry also applied independently to Anima and P-Image. Actual GPU graph regression submitted.
 
 ## Current pass: direct ComfyUI checkout installation
 
