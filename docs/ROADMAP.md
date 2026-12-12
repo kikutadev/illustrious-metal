@@ -11,6 +11,10 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - Publish original artwork only after the owner has explicitly marked that exact image Like in Stock. AI scores, technical success and absence of a rejection are not approval. Keep all other candidates local. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
+## Current pass: strict text-adapter validation and gallery qualification
+
+Validate text-encoder factor shapes, dtype and scalar finite alpha at the ordinary and dedicated ComfyUI loader boundaries. Reject malformed adapters before sampling, preserve separate MODEL and CLIP strengths and verify real installed adapters against the same checkpoint. Register original finished artwork privately with explicit provenance and review; omit pixel-identical technical duplicates. Publish only exact owner-liked images.
+
 ## Current pass: native LoRA folding and validation
 
 Ordered folding now prepares at most four factor pairs per command batch for the same weight, preserving FP16 rounding between dispatches and sticky nonfinite validation. Six ordered synthetic folds matched independent dispatches exactly with both ordinary and shared encoder configurations. 64 Rust tests passed; real two-adapter ABBA and standard/native two-LoRA artwork qualification queued. No speed claim until the real benchmark completes. Stock is read-only; all new images remain local.
