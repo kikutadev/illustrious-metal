@@ -4,14 +4,17 @@ The custom nodes invoke the standalone Rust/Metal renderer. Standalone native no
 
 ## Install
 
-1. On Apple Silicon, build this repository with `cargo build --release --locked`. Run `bash scripts/fetch-tokenizer.sh` if using standalone Generate/Edit/Sample nodes; standard KSampler with ComfyUI CLIP does not need this tokenizer.
-2. Install [ComfyUI](https://github.com/Comfy-Org/ComfyUI) normally. From the Illustrious Metal repository root, link the node package to your existing ComfyUI installation:
+1. Install [ComfyUI](https://github.com/Comfy-Org/ComfyUI) normally on Apple Silicon, then clone and build in its custom_nodes directory:
 
    ```sh
-   ln -s "$PWD/comfyui_illustrious_metal" /path/to/ComfyUI/custom_nodes/illustrious_metal
+   cd /path/to/ComfyUI/custom_nodes
+   git clone https://github.com/kikutadev/illustrious-metal.git
+   cd illustrious-metal
+   cargo build --release --locked
    ```
 
-   The package finds the executable and tokenizer relative to the real repository directory. If copying instead of linking, set the environment variables `ILLUSTRIOUS_METAL_BIN` and `ILLUSTRIOUS_METAL_TOKENIZER` to absolute paths before starting ComfyUI.
+   Run `bash scripts/fetch-tokenizer.sh` if using standalone Generate/Edit/Sample nodes; standard KSampler with ComfyUI CLIP does not need this tokenizer.
+2. For an existing checkout outside ComfyUI, link its `comfyui_illustrious_metal` subdirectory into custom_nodes instead. Use only one installation. The package finds the executable and tokenizer relative to the repository; `ILLUSTRIOUS_METAL_BIN` and `ILLUSTRIOUS_METAL_TOKENIZER` override the paths.
 3. Put your FP16 SDXL checkpoint in ComfyUI's `models/checkpoints` and compatible SDXL LoRAs in `models/loras` (or the corresponding configured extra model folders). Check model-specific license terms.
 4. Restart ComfyUI. Load [generate.json](workflows/generate.json) into the workflow editor, select your actual checkpoint filename, and queue a generation. [generate-api.json](workflows/generate-api.json) is the API-format equivalent for use with `/prompt`. For two LoRAs, import [generate-loras.json](workflows/generate-loras.json) ([API graph](workflows/generate-loras-api.json)) and select your downloaded files. See the roadmap for adapter validation. See the [gallery](../gallery/README.md) for publication status.
 
