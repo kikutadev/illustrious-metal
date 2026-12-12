@@ -11,9 +11,13 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - Publish original artwork only after the owner has explicitly marked that exact image Like in Stock. AI scores, technical success and absence of a rejection are not approval. Keep all other candidates local. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
+## Current pass: source-aware weight prefetch
+
+The direct-read trace currently excludes the entire folded LoRA overlay. Learn exact ranges from both immutable source files in one bounded queue; discriminate identical offsets by source, preserve cache admission, and verify real LoRA predictor outputs and timing against the previous binary. Keep the default prefetch policy unchanged until measured.
+
 ## Current pass: interruptible native predictor pipe writes
 
-Ensure a full child input pipe never blocks the ComfyUI sampling thread past an interrupt check. Use nonblocking descriptors, bounded select loops and explicit handling of transient EAGAIN. Verified real 8 MiB stalled pipe interruption, child reaping and session reset. Nonblocking read/write with EAGAIN retry also applied independently to Anima and P-Image. Actual GPU graph regression submitted.
+Ensure a full child input pipe never blocks the ComfyUI sampling thread past an interrupt check. Use nonblocking descriptors, bounded select loops and explicit handling of transient EAGAIN. Verified real 8 MiB stalled pipe interruption, child reaping and session reset. Nonblocking read/write with EAGAIN retry also applied independently to Anima and P-Image. Actual GPU regression completed: all four standard LoRA/native VAE/ordinary and masked img2img graphs match previous RGB exactly.
 
 ## Current pass: direct ComfyUI checkout installation
 
