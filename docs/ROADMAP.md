@@ -2,6 +2,10 @@
 
 Goal: create beautiful high-resolution character illustrations with the fastest practical native Apple Silicon workflow. Keep the character central. Optimize quality-preserving latency first, then memory; test approximations separately. Do not trade away the ability to control image composition and details. No MLX dependency in native inference.
 
+## Current pass: generalized convolution adapter folding and high-resolution memory
+
+Extend the existing strict adapter planner and native folding path to Tucker/LoCon mid factors (no full dense delta allocation), through both ordinary ComfyUI and standalone loaders. Share offline and session fold execution. Qualify against the installed ComfyUI formula, including malformed factors and ordered stacks. Scope large VAE attention intermediates to their actual lifetime, then compare exact RGB/float output and measured peak memory at high resolution. Keep unqualified formats rejected and do not publish technical images or claim unmeasured performance. Further work: DoRA, LoHa/LoKr, measured attention/FFN tuning on multiple resolutions and checkpoint-quality regressions.
+
 ## ComfyUI integration and real-art validation
 
 Python unit suite: 26 passed. Real WAI v17 standard Comfy loader: 14 adapters passed with exact MODEL/CLIP mapping. Revised 768×1024 20-step two-adapter workflow: actual standard and native Comfy graphs produced identical RGB. Co-installation: all six hook orders passed, including 21 factor spellings, repeated targets, negative/zero strength, malformed alpha, ordinary MODEL isolation and borrowed export.
