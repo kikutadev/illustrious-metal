@@ -18,7 +18,7 @@ from comfy import lora,sd,model_patcher
 from types import SimpleNamespace
 import torch
 from safetensors.torch import save_file,load_file
-from comfyui_illustrious_metal import checkpoint,adapters,render_client as il
+from comfyui_illustrious_metal import checkpoint,adapters as il
 from comfyui_anima_metal import native_model as an_model,adapters as an
 from comfyui_p_image_metal import native_model as pi_model,adapters as pi
 original_keys,original_loader=lora.model_lora_keys_unet,sd.load_lora_for_models

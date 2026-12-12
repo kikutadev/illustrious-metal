@@ -1,19 +1,27 @@
+// Check the exact stored FP16 bits, not an FP32 intermediate. Nonfinite
+// output is rejected before the buffer can be published.
+inline void store_lora_checked(device half* dst,uint index,half value,device atomic_uint* bad) {
+    dst[index]=value;
+    if((as_type<ushort>(value)&0x7c00u)==0x7c00u)
+        atomic_fetch_or_explicit(bad,1u,memory_order_relaxed);
+}
+
 // Rank-one sliders are an outer product; no padded matrix tiles or barriers.
 kernel void lora_merge_rank1(device const half* up [[buffer(0)]],
  device const half* down [[buffer(1)]],device half* w [[buffer(2)]],
- constant uint* p [[buffer(3)]],uint2 g [[threadgroup_position_in_grid]],
+ device atomic_uint* bad [[buffer(3)]],constant uint* p [[buffer(4)]],uint2 g [[threadgroup_position_in_grid]],
  uint tid [[thread_index_in_threadgroup]]) {
     uint row=g.y, col=g.x*256+tid, i=p[1];
     if(row>=p[0]||col>=i)return;
     uint ix=row*i+col;
     float sum=float(up[row])*float(down[col]);
-    w[ix]=half(float(w[ix])+as_type<float>(p[3])*sum);
+    store_lora_checked(w,ix,half(float(w[ix])+as_type<float>(p[3])*sum),bad);
 }
 
 // One 64x64 output tile: Up[O,R] times Down[R,I], FP32 accumulation.
 // Store the merged checkpoint directly, including edge tiles.
 kernel void lora_merge(device const half* x [[buffer(0)]],device const half* w [[buffer(1)]],
- device half* y [[buffer(2)]],constant uint* s [[buffer(3)]],uint2 g [[threadgroup_position_in_grid]],
+ device half* y [[buffer(2)]],device atomic_uint* bad [[buffer(3)]],constant uint* s [[buffer(4)]],uint2 g [[threadgroup_position_in_grid]],
  uint tid [[thread_index_in_threadgroup]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint M=64,N=64,K=32,LD=40;
     threadgroup half a[M*LD], bt[N*LD];
@@ -59,13 +67,13 @@ kernel void lora_merge(device const half* x [[buffer(0)]],device const half* w [
         for(uint j=0;j<4;j++){
             uint r=r0+rm+i*16,n=n0+cn+j*16;
             float scale=as_type<float>(s[3]);
-            if(r<s[0]&&n<s[1])y[r*s[1]+n]=half(float(y[r*s[1]+n])+scale*c[i][j].thread_elements()[0]);
-            if(r<s[0]&&n+1<s[1])y[r*s[1]+n+1]=half(float(y[r*s[1]+n+1])+scale*c[i][j].thread_elements()[1]);
+            if(r<s[0]&&n<s[1])store_lora_checked(y,r*s[1]+n,half(float(y[r*s[1]+n])+scale*c[i][j].thread_elements()[0]),bad);
+            if(r<s[0]&&n+1<s[1])store_lora_checked(y,r*s[1]+n+1,half(float(y[r*s[1]+n+1])+scale*c[i][j].thread_elements()[1]),bad);
         }
     }
 }
 
-kernel void lora_merge_float(device const float* up [[buffer(0)]],device const float* down [[buffer(1)]],device half* w [[buffer(2)]],constant uint* p [[buffer(3)]],uint2 g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+kernel void lora_merge_float(device const float* up [[buffer(0)]],device const float* down [[buffer(1)]],device half* w [[buffer(2)]],device atomic_uint* bad [[buffer(3)]],constant uint* p [[buffer(4)]],uint2 g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
     uint row=g.y*16+tid/16,col=g.x*16+tid%16,o=p[0],i=p[1],rank=p[2];
     threadgroup float a[16][16],b[16][16];
     float sum=0.f;
@@ -77,5 +85,5 @@ kernel void lora_merge_float(device const float* up [[buffer(0)]],device const f
         for(uint j=0;j<16;j++)sum=fma(b[tid/16][j],a[j][tid%16],sum);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if(row<o&&col<i){uint ix=row*i+col;w[ix]=half(float(w[ix])+as_type<float>(p[3])*sum);}
+    if(row<o&&col<i){uint ix=row*i+col;store_lora_checked(w,ix,half(float(w[ix])+as_type<float>(p[3])*sum),bad);}
 }

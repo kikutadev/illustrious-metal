@@ -94,6 +94,7 @@ pub(super) fn fold_buffer(
     let p = [o as u32, i as u32, r as u32, s.to_bits()];
     let rank_one = half && r == 1;
     let tile = if half { 64 } else { 16 };
+    let bad = g.data(&0u32.to_le_bytes());
     g.run(|c| {
         g.encode_offsets(
             c,
@@ -104,8 +105,8 @@ pub(super) fn fold_buffer(
             } else {
                 "lora_merge_float"
             },
-            &[&ub, &db, wb],
-            &[0, 0, offset],
+            &[&ub, &db, wb, &bad],
+            &[0, 0, offset, 0],
             &p,
             if rank_one {
                 size(i.div_ceil(256), o)
@@ -117,10 +118,8 @@ pub(super) fn fold_buffer(
         )
     })?;
     g.flush()?;
-    let raw = unsafe { std::slice::from_raw_parts(wb.contents().cast::<u8>().add(offset), len) };
     ensure!(
-        raw.chunks_exact(2)
-            .all(|b| u16::from_le_bytes([b[0], b[1]]) & 0x7c00 != 0x7c00),
+        unsafe { *bad.contents().cast::<u32>() } == 0,
         "nonfinite merged weight"
     );
     Ok(())
@@ -129,6 +128,32 @@ pub(super) fn fold_buffer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn all_fold_kernels_reject_stored_half_overflow() -> Result<()> {
+        let g = Gpu::new(crate::gpu::GpuConfig::default())?;
+        for (dtype, rank) in [(Dtype::F16, 1), (Dtype::F16, 3), (Dtype::F32, 3)] {
+            let make = |n: usize| -> Vec<u8> {
+                if dtype == Dtype::F16 {
+                    (0..n)
+                        .flat_map(|_| half::f16::from_f32(512.).to_bits().to_le_bytes())
+                        .collect()
+                } else {
+                    (0..n).flat_map(|_| 512f32.to_le_bytes()).collect()
+                }
+            };
+            let dn = make(rank * 7);
+            let up = make(5 * rank);
+            let dn = TensorView::new(dtype, vec![rank, 7], &dn)?;
+            let up = TensorView::new(dtype, vec![5, rank], &up)?;
+            let base = vec![0u8; 5 * 7 * 2];
+            assert!(fold_weight(&g, &base, &dn, &up, 5, 7, rank, 1., |_| Ok(())).is_err());
+            let mut invalid = base.clone();
+            invalid[..2].copy_from_slice(&0x7e00u16.to_le_bytes());
+            assert!(fold_weight(&g, &invalid, &dn, &up, 5, 7, rank, 0.0001, |_| Ok(())).is_err());
+            fold_weight(&g, &base, &dn, &up, 5, 7, rank, 0.0001, |_| Ok(()))?;
+        }
+        Ok(())
+    }
     #[test]
     fn mixed_factor_upload_exact_and_finite() -> Result<()> {
         let g = Gpu::new(crate::gpu::GpuConfig::default())?;

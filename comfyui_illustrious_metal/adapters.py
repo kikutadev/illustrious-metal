@@ -170,7 +170,7 @@ def export_tensors(tensors):
         storage=tensor.untyped_storage().data_ptr()
         if storage in seen:
             tensor=tensor.clone()
-        seen.add(storage)
+        seen.add(tensor.untyped_storage().data_ptr())
         packed[key]=tensor
     return packed
 
