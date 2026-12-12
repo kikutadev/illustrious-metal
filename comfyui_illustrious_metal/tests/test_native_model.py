@@ -288,6 +288,26 @@ class NativeModelTests(unittest.TestCase):
         finally:
             comfy.lora=old
 
+    def test_locon_mid_normalize_and_export(self):
+        class LoRAAdapter:
+            def __init__(self,weights):self.weights=weights
+        stem="lora_unet_input_blocks_0_0"
+        key="diffusion_model.input_blocks.0.0.weight"
+        shapes={key:(5,3,3,3)}
+        down=torch.ones(2,3,1,1,dtype=torch.float16)
+        up=torch.ones(5,2,1,1,dtype=torch.float32)
+        mid=torch.ones(2,2,3,3,dtype=torch.bfloat16)
+        weights={stem+".lora_down.weight":down,stem+".lora_up.weight":up,stem+".lora_mid.weight":mid}
+        self.assertEqual(set(adapters.normalize_adapter(weights,{stem:key},{},False)),set(weights))
+        with self.assertRaises(ValueError):adapters.normalize_adapter(weights,{}, {stem:key},True)
+        with patch.dict(sys.modules,{"comfy.weight_adapter.lora":types.SimpleNamespace(LoRAAdapter=LoRAAdapter)}):
+            def collect(m,strength):return adapters.collect_native_lora({key:LoRAAdapter((up,down,None,m,None,None))},shapes,strength,1)
+            self.assertEqual(set(collect(mid,.5)[1]),set(weights))
+            self.assertEqual(collect(mid,0),([key],{}))
+            for bad in (mid[:,:,:2],mid[:1],mid.to(torch.int32)):
+                for strength in (.5,0):
+                    with self.assertRaises(ValueError):collect(bad,strength)
+
     def test_native_lora_export_and_rejection(self):
         from safetensors.torch import load_file
         import tempfile

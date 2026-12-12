@@ -43,6 +43,7 @@ const KERNEL_NAMES: &[&str] = &[
     "lora_merge",
     "lora_merge_rank1",
     "lora_merge_float",
+    "lora_contract_mid",
     "conv_tile",
     "conv_tile64",
     "linear_tile64",

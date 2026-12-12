@@ -4,7 +4,20 @@ Goal: create beautiful high-resolution character illustrations with the fastest 
 
 ## Current pass: generalized convolution adapter folding and high-resolution memory
 
-Extend the existing strict adapter planner and native folding path to Tucker/LoCon mid factors (no full dense delta allocation), through both ordinary ComfyUI and standalone loaders. Share offline and session fold execution. Qualify against the installed ComfyUI formula, including malformed factors and ordered stacks. Scope large VAE attention intermediates to their actual lifetime, then compare exact RGB/float output and measured peak memory at high resolution. Keep unqualified formats rejected and do not publish technical images or claim unmeasured performance. Further work: DoRA, LoHa/LoKr, measured attention/FFN tuning on multiple resolutions and checkpoint-quality regressions.
+Implemented Tucker/LoCon mid factors through both ordinary ComfyUI and standalone loaders. The planner validates dimensions and dtypes before GPU allocation; the Metal contraction builds only rank × flattened-input factors (FP32), not a dense delta. Offline and session folding now share the ordered fold path. Mixed FP16/BF16/FP32, repeated positive/negative factors, and clone-local patches are covered by Rust/Python tests (65/27 passed).
+
+Actual installed ComfyUI and WAI v17 first-convolution tensors: synthetic rank-three Tucker factors were mapped/exported exactly; malformed shapes and integer mid factors rejected, including at zero strength. Offline Metal vs ComfyUI FP32 merge at strengths +0.75, -0.75 and 0 was bit-identical after FP16 conversion. At -0.5, maximum absolute FP16 difference was 0.00000190735 (within one neighboring FP16 value), consistent with fused vs separate multiply/add rounding. This is not validation of a distributed LoCon checkpoint or a full image graph.
+
+Scope the VAE attention score tile to its actual lifetime instead of retaining it through full-resolution decoder layers. M1 Max, WAI v17, 1024×1536, identical deterministic random latent, alternating baseline/candidate/candidate/baseline, baseline built from b6bb5b7:
+
+| Build | VAE seconds (two runs) | Sampled Metal peak |
+|---|---:|---:|
+| Baseline | 2.808, 2.743 | 3745185792 B |
+| Score lifetime | 2.728, 2.005 | 3694854144 B |
+
+All four FP32 RGB SHA256 values: `3810a4a006cb818a9472cced512b450609bce3d4819c0f714ff54bf81dd85d75`. Peak decreased by exactly 48 MiB. Timing varied; shared host load prevents a reliable isolated speed claim. Reproduce with `scripts/check-vae-peak.py` and `scripts/check-locon.py` (ComfyUI Python environment).
+
+Further work: DoRA, LoHa/LoKr, measured attention/FFN tuning on multiple resolutions and checkpoint-quality regressions. Keep unqualified formats rejected; do not publish technical images.
 
 ## ComfyUI integration and real-art validation
 

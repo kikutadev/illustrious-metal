@@ -39,6 +39,7 @@ fn float_factor(g: &Gpu, t: &TensorView) -> Result<Buffer> {
     }
     Ok(buffer)
 }
+#[cfg(test)]
 pub(super) fn fold_weight<T>(
     g: &Gpu,
     base: &[u8],
@@ -61,6 +62,7 @@ pub(super) fn fold_weight<T>(
 
 /// Fold in place into a shared full-tensor allocation. Each dispatch rounds
 /// back to FP16 and completes before the next adapter observes its result.
+#[cfg(test)]
 pub(super) fn fold_buffer(
     g: &Gpu,
     wb: &Buffer,
@@ -73,7 +75,7 @@ pub(super) fn fold_buffer(
     s: f32,
 ) -> Result<()> {
     let bad = g.data(&0u32.to_le_bytes());
-    if let Some(job) = Prepared::new(g, wb, offset, dn, up, o, i, r, s)? {
+    if let Some(job) = Prepared::new(g, wb, offset, dn, up, None, o, i, r, s)? {
         g.run(|c| job.encode(g, c, wb, &bad))?;
         finish(g, &bad)?;
     }
@@ -95,6 +97,7 @@ impl Prepared {
         offset: usize,
         dn: &TensorView,
         up: &TensorView,
+        mid: Option<&TensorView>,
         o: usize,
         i: usize,
         r: usize,
@@ -114,8 +117,33 @@ impl Prepared {
                     .is_some_and(|end| end <= wb.length() as usize),
             "invalid fold buffer span"
         );
-        let half = dn.dtype() == Dtype::F16 && up.dtype() == Dtype::F16;
-        let (down, up) = if half {
+        let half = mid.is_none() && dn.dtype() == Dtype::F16 && up.dtype() == Dtype::F16;
+        let (down, up) = if let Some(mid) = mid {
+            // Contract Tucker factors into a rank × flattened-input matrix,
+            // never a dense output × input delta. Keep the contraction FP32.
+            let down = float_factor(g, dn)?;
+            let mid_buffer = float_factor(g, mid)?;
+            let up = float_factor(g, up)?;
+            let channels = dn.shape()[1];
+            let spatial = i / channels;
+            let count = r
+                .checked_mul(i)
+                .filter(|&n| n <= u32::MAX as usize)
+                .ok_or_else(|| anyhow::anyhow!("LoCon factor size overflow"))?;
+            let contracted = g.alloc(count * 4);
+            g.run(|cmd| {
+                g.encode(
+                    cmd,
+                    "lora_contract_mid",
+                    &[&down, &mid_buffer, &contracted],
+                    &[r as u32, channels as u32, spatial as u32, count as u32],
+                    size(count, 1),
+                    256,
+                    false,
+                )
+            })?;
+            (contracted, up)
+        } else if half {
             (g.data(dn.data()), g.data(up.data()))
         } else {
             (float_factor(g, dn)?, float_factor(g, up)?)
@@ -172,18 +200,27 @@ pub(super) fn fold_jobs(
     g: &Gpu,
     wb: &Buffer,
     base: &[u8],
-    jobs: &[(usize, MergeJob<'_, '_>)],
+    jobs: &[MergeJob<'_, '_>],
 ) -> Result<()> {
     let bad = g.data(&0u32.to_le_bytes());
     for chunk in jobs.chunks(4) {
         let mut prepared = Vec::with_capacity(chunk.len());
-        for (_, job) in chunk {
+        for job in chunk {
             let offset = (job.w.data().as_ptr() as usize)
                 .checked_sub(base.as_ptr() as usize)
                 .ok_or_else(|| anyhow::anyhow!("invalid fold offset"))?;
-            if let Some(p) =
-                Prepared::new(g, wb, offset, &job.dn, &job.up, job.o, job.i, job.r, job.s)?
-            {
+            if let Some(p) = Prepared::new(
+                g,
+                wb,
+                offset,
+                &job.dn,
+                &job.up,
+                job.mid.as_ref(),
+                job.o,
+                job.i,
+                job.r,
+                job.s,
+            )? {
                 prepared.push(p);
             }
         }
@@ -203,6 +240,81 @@ pub(super) fn fold_jobs(
 mod tests {
     use super::*;
     #[test]
+    fn locon_mid_matches_explicit_contraction_in_ordered_stack() -> Result<()> {
+        let g = Gpu::new(crate::gpu::GpuConfig::default())?;
+        // Non-symmetric rank-two mid, non-square kernel, mixed FP16/BF16/F32.
+        let (o, c, r, spatial) = (3, 4, 2, 6);
+        let i = c * spatial;
+        let values = |n: usize| {
+            (0..n)
+                .map(|j| (j as i32 % 11 - 5) as f32 / 32.)
+                .collect::<Vec<_>>()
+        };
+        let down = values(r * c);
+        let mid = values(r * r * spatial);
+        let up = values(o * r);
+        let raw_half = |v: &[f32]| {
+            v.iter()
+                .flat_map(|x| half::f16::from_f32(*x).to_bits().to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let raw_bfloat = |v: &[f32]| {
+            v.iter()
+                .flat_map(|x| half::bf16::from_f32(*x).to_bits().to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let raw_f32 = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let dn = raw_half(&down);
+        let md = raw_bfloat(&mid);
+        let up = raw_f32(&up);
+        let base = raw_half(&values(o * i));
+        let mut expanded = vec![0f32; r * i];
+        for a in 0..r {
+            for b in 0..c {
+                for k in 0..spatial {
+                    expanded[a * i + b * spatial + k] = (0..r)
+                        .map(|t| mid[(a * r + t) * spatial + k] * down[t * c + b])
+                        .sum();
+                }
+            }
+        }
+        let expanded = raw_f32(&expanded);
+        let up = TensorView::new(Dtype::F32, vec![o, r], &up)?;
+        let expected = g.data(&base);
+        let actual = g.data(&base);
+        let mut jobs = Vec::new();
+        for s in [0.5, -0.75, 0.25, 1., -0.5] {
+            fold_buffer(
+                &g,
+                &expected,
+                0,
+                &TensorView::new(Dtype::F32, vec![r, i], &expanded)?,
+                &up,
+                o,
+                i,
+                r,
+                s,
+            )?;
+            jobs.push(MergeJob {
+                key: "test".into(),
+                w: TensorView::new(Dtype::F16, vec![o, c, 2, 3], &base)?,
+                dn: TensorView::new(Dtype::F16, vec![r, c, 1, 1], &dn)?,
+                up: up.clone(),
+                mid: Some(TensorView::new(Dtype::BF16, vec![r, r, 2, 3], &md)?),
+                o,
+                i,
+                r,
+                s,
+            });
+        }
+        fold_jobs(&g, &actual, &base, &jobs)?;
+        let read = |b: &Buffer| unsafe {
+            std::slice::from_raw_parts(b.contents().cast::<u8>(), base.len()).to_vec()
+        };
+        assert_eq!(read(&actual), read(&expected));
+        Ok(())
+    }
+    #[test]
     fn ordered_fold_batch_matches_single_dispatches() -> Result<()> {
         for shared_encoder in [false, true] {
             let g = Gpu::new(crate::gpu::GpuConfig {
@@ -220,23 +332,21 @@ mod tests {
             let reference = g.data(&base);
             let batched = g.data(&base);
             let mut jobs = Vec::new();
-            for (index, s) in [0.35, -0.7, 0.13, 1., -0.29, 0.9].into_iter().enumerate() {
+            for s in [0.35, -0.7, 0.13, 1., -0.29, 0.9] {
                 let dn = TensorView::new(Dtype::F16, vec![3, 7], &dn)?;
                 let up = TensorView::new(Dtype::F16, vec![5, 3], &up)?;
                 fold_buffer(&g, &reference, 0, &dn, &up, 5, 7, 3, s)?;
-                jobs.push((
-                    index,
-                    MergeJob {
-                        key: "test".into(),
-                        w: TensorView::new(Dtype::F16, vec![5, 7], &base)?,
-                        dn,
-                        up,
-                        o: 5,
-                        i: 7,
-                        r: 3,
-                        s,
-                    },
-                ));
+                jobs.push(MergeJob {
+                    key: "test".into(),
+                    w: TensorView::new(Dtype::F16, vec![5, 7], &base)?,
+                    dn,
+                    up,
+                    mid: None,
+                    o: 5,
+                    i: 7,
+                    r: 3,
+                    s,
+                });
             }
             fold_jobs(&g, &batched, &base, &jobs)?;
             let read = |b: &Buffer| unsafe {

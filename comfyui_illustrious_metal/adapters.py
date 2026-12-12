@@ -102,7 +102,12 @@ def normalize_adapter(weights,unet,clip,include_clip):
                         or value_alpha.is_complex() or not math.isfinite(float(value_alpha.item()))):
                     raise ValueError("Invalid SDXL LoRA alpha: "+stem)
                 used.add(alpha)
+            mid=stem+".lora_mid.weight"
+            if mid in weights:
+                if scope!="model":raise ValueError("LoCon mid is only supported for U-Net convolutions: "+stem)
+                used.add(mid)
             if scope=="model" or include_clip:
+                if mid in weights:out[alias+".lora_mid.weight"]=weights[mid]
                 out[alias+".lora_down.weight"]=value
                 out[alias+".lora_up.weight"]=weights[up_name]
                 if alpha in weights:out[alias+".alpha"]=weights[alpha]
@@ -168,17 +173,29 @@ def collect_native_lora(patches, shapes, strength, strength_model):
         if type(patch) is not LoRAAdapter:
             raise ValueError(f"Unsupported native MODEL adapter: {type(patch).__name__}")
         up, down, alpha, mid, dora, reshape = patch.weights
-        if any(v is not None for v in (mid,dora,reshape)):
-            raise ValueError("Native MODEL supports ordinary LoRA only, not mid/DoRA/reshape")
+        if dora is not None or reshape is not None:
+            raise ValueError("Native MODEL does not support DoRA/reshape")
         base=shapes[name]
+        if down.ndim<2 or up.ndim<2:
+            raise ValueError(f"Unsupported native LoRA factor rank for {name}")
+        if mid is not None:
+            rank=down.shape[0]
+            if (len(base)!=4 or tuple(mid.shape)!=(rank,rank,*base[2:])
+                    or down.shape[1]!=base[1] or any(v!=1 for v in down.shape[2:])):
+                raise ValueError(f"Unsupported native LoCon mid shape for {name}")
+            down_matches=True
+        else:
+            down_matches=(tuple(down.shape[1:])==base[1:] or (down.ndim==2 and down.shape[1]==math.prod(base[1:])))
         if (len(base) not in (2,4) or up.ndim not in (2,len(base)) or down.ndim not in (2,len(base))
-                or (tuple(down.shape[1:])!=base[1:] and not (down.ndim==2 and down.shape[1]==math.prod(base[1:])))
+                or not down_matches
                 or up.shape[0]!=base[0]
                 or down.shape[0]<=0 or up.shape[1]!=down.shape[0]
                 or any(v!=1 for v in up.shape[2:])):
             raise ValueError(f"Unsupported native LoRA shape for {name}")
         stem="lora_unet_"+name[len("diffusion_model."):-len(".weight")].replace(".","_")
-        for suffix, value in ((".lora_up.weight",up),(".lora_down.weight",down)):
+        factors=[(".lora_up.weight",up),(".lora_down.weight",down)]
+        if mid is not None:factors.append((".lora_mid.weight",mid))
+        for suffix, value in factors:
             if value.dtype not in (torch.float16,torch.bfloat16,torch.float32):
                 raise ValueError("Unsupported native LoRA dtype")
             if strength!=0:

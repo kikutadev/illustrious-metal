@@ -293,7 +293,9 @@ impl Model<'_> {
         let d = x.c;
         let out = self.g.activation(x.h, x.w, d, Precision::F32)?;
         let rows = self.options.attention.attn_rows.min(n);
-        let scores = self.g.scratch("vae_scores", rows * n * 4);
+        // The quadratic score tile is local to this attention block. Do not
+        // retain it through the much larger full-resolution decoder layers.
+        let scores = self.g.alloc(rows * n * 4);
         for base in (0..n).step_by(rows) {
             let r = rows.min(n - base);
             let p = [n, d, base, r].map(|x| x as u32);

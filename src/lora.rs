@@ -19,7 +19,9 @@ mod fold;
 mod plan;
 #[cfg(test)]
 use fold::fold_buffer;
-use fold::{fold_jobs, fold_weight};
+use fold::fold_jobs;
+#[cfg(test)]
+use fold::fold_weight;
 #[cfg(test)]
 use plan::{adapter_alias, alias, scale};
 use plan::{adapter_jobs, adapter_jobs_with_aliases, checkpoint_aliases, MergeJob};
@@ -79,10 +81,9 @@ pub(crate) fn fold_adapters(
         .iter()
         .map(|(path, _, _)| -> Result<Mmap> { Ok(unsafe { Mmap::map(&fs::File::open(path)?)? }) })
         .collect::<Result<Vec<_>>>()?;
-    let mut grouped: std::collections::BTreeMap<usize, Vec<(usize, MergeJob<'_, '_>)>> =
-        Default::default();
+    let mut grouped: std::collections::BTreeMap<usize, Vec<MergeJob<'_, '_>>> = Default::default();
     let mut reports = Vec::new();
-    for (index, ((path, strength, clip_strength), map)) in specs.iter().zip(&maps).enumerate() {
+    for ((path, strength, clip_strength), map) in specs.iter().zip(&maps) {
         let ad = SafeTensors::deserialize(map)?;
         let jobs = adapter_jobs_with_aliases(st, &ad, (*strength, *clip_strength), &aliases)?;
         let count = jobs.len();
@@ -103,7 +104,7 @@ pub(crate) fn fold_adapters(
             grouped
                 .entry(full.data().as_ptr() as usize)
                 .or_default()
-                .push((index, job));
+                .push(job);
         }
         reports.push(json!({"path":path,"scale":strength,"clip_scale":clip_strength,"targets":count,"inactive_clip_l_targets":inactive}));
     }
@@ -111,7 +112,7 @@ pub(crate) fn fold_adapters(
         let file = tempfile::tempfile()?;
         let mut end = 0usize;
         for jobs in grouped.into_values() {
-            let key = &jobs[0].1.key;
+            let key = &jobs[0].key;
             let full = st.tensor(key)?;
             let start = end;
             end = end
@@ -171,6 +172,7 @@ pub(crate) fn inspect_lora(
     Ok(json!({
         "adapter_tensors": ad.names().len(),
         "targets": jobs.len(),
+        "locon_targets": jobs.iter().filter(|j| j.mid.is_some()).count(),
         "unet_targets": unet,
         "clip_l_targets": clip_l,
         "clip_g_targets": clip_g,
@@ -215,25 +217,22 @@ pub unsafe fn merge_lora(
         let g = Gpu::new(crate::gpu::GpuConfig::default())?;
         let t = Instant::now();
         let mut patched = 0u64;
-        for MergeJob {
-            key,
-            w,
-            dn,
-            up,
-            o,
-            i,
-            r,
-            s,
-        } in jobs.iter()
-        {
-            let offset = w.data().as_ptr() as usize - base.as_ptr() as usize;
-            patched += objc::rc::autoreleasepool(|| {
-                fold_weight(&g, w.data(), dn, up, *o, *i, *r, *s, |raw| {
-                    file.write_all_at(raw, offset as u64)?;
-                    Ok(raw.len() as u64)
-                })
+        for job in &jobs {
+            let data = job.w.data();
+            let offset = data.as_ptr() as usize - base.as_ptr() as usize;
+            if job.s == 0. {
+                continue;
+            }
+            patched += objc::rc::autoreleasepool(|| -> Result<u64> {
+                let buffer = g.data(data);
+                fold_jobs(&g, &buffer, data, std::slice::from_ref(job))?;
+                let raw = unsafe {
+                    std::slice::from_raw_parts(buffer.contents().cast::<u8>(), data.len())
+                };
+                file.write_all_at(raw, offset as u64)?;
+                Ok(raw.len() as u64)
             })
-            .with_context(|| format!("fold {key}"))?;
+            .with_context(|| format!("fold {}", job.key))?;
         }
         file.flush()?;
         file.sync_all()?;

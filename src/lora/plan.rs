@@ -150,6 +150,7 @@ fn dimensions(
     base: &TensorView,
     down: &TensorView,
     up: &TensorView,
+    mid: Option<&TensorView>,
 ) -> Result<(usize, usize, usize)> {
     ensure!(
         base.dtype() == Dtype::F16
@@ -164,17 +165,39 @@ fn dimensions(
     ensure!(b.len() == 2 || b.len() == 4, "base rank");
     let o = b[0];
     let i: usize = b[1..].iter().product();
+    ensure!(d.len() >= 2 && u.len() >= 2, "invalid factor rank");
+    let down_matches = if let Some(mid) = mid {
+        ensure!(
+            matches!(mid.dtype(), Dtype::F16 | Dtype::BF16 | Dtype::F32),
+            "unsupported mid dtype"
+        );
+        let m = mid.shape();
+        ensure!(
+            b.len() == 4 && m.len() == 4 && m[0] == d[0] && m[1] == d[0] && m[2..] == b[2..],
+            "unsupported LoCon mid shape {b:?} {m:?}"
+        );
+        d[1] == b[1] && d[2..].iter().all(|&v| v == 1)
+    } else {
+        d[1..] == b[1..] || (d.len() == 2 && d[1] == i)
+    };
     ensure!(
         (d.len() == b.len() || d.len() == 2)
             && (u.len() == b.len() || u.len() == 2)
-            && (d[1..] == b[1..] || (d.len() == 2 && d[1] == i))
+            && down_matches
             && u[0] == o
             && u[1] == d[0]
             && u[2..].iter().all(|&v| v == 1),
         "unsupported LoRA shape {b:?} {d:?} {u:?}"
     );
     ensure!(
-        d[0] > 0 && o > 0 && i > 0 && [o, i, d[0]].iter().all(|&v| v <= u32::MAX as usize),
+        d[0] > 0
+            && o > 0
+            && i > 0
+            && [o, i, d[0]].iter().all(|&v| v <= u32::MAX as usize)
+            && [(o, i), (o, d[0]), (d[0], i)]
+                .iter()
+                .all(|&(a, b)| a.checked_mul(b).is_some_and(|n| n <= u32::MAX as usize))
+            && mid.is_none_or(|m| m.shape().iter().product::<usize>() <= u32::MAX as usize),
         "invalid dimensions"
     );
     Ok((o, i, d[0]))
@@ -184,6 +207,7 @@ pub(super) struct MergeJob<'a, 'b> {
     pub(super) w: TensorView<'a>,
     pub(super) dn: TensorView<'b>,
     pub(super) up: TensorView<'b>,
+    pub(super) mid: Option<TensorView<'b>>,
     pub(super) o: usize,
     pub(super) i: usize,
     pub(super) r: usize,
@@ -322,7 +346,14 @@ pub(super) fn adapter_jobs_with_aliases<'a, 'b>(
         } else {
             full
         };
-        let (o, i, r) = dimensions(&w, &dn, &up)?;
+        let mn = format!("{n}.lora_mid.weight");
+        let mid = if names.contains(mn.as_str()) {
+            used.insert(mn.clone());
+            Some(ad.tensor(&mn)?)
+        } else {
+            None
+        };
+        let (o, i, r) = dimensions(&w, &dn, &up, mid.as_ref())?;
         let strength = if target.starts_with("model.diffusion_model.") {
             strengths.0
         } else {
@@ -337,6 +368,7 @@ pub(super) fn adapter_jobs_with_aliases<'a, 'b>(
             w,
             dn,
             up,
+            mid,
             o,
             i,
             r,

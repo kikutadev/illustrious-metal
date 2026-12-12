@@ -6,6 +6,17 @@ inline void store_lora_checked(device half* dst,uint index,half value,device ato
         atomic_fetch_or_explicit(bad,1u,memory_order_relaxed);
 }
 
+// Tucker convolution: Down[R,C] and Mid[R,R,KH,KW] -> Down'[R,C,KH,KW].
+kernel void lora_contract_mid(device const float* down [[buffer(0)]],
+ device const float* mid [[buffer(1)]],device float* output [[buffer(2)]],
+ constant uint* p [[buffer(3)]],uint id [[thread_position_in_grid]]) {
+    if(id>=p[3])return;
+    uint r=p[0], c=p[1], spatial=p[2], k=id%spatial, col=(id/spatial)%c, row=id/(c*spatial);
+    float sum=0.f;
+    for(uint t=0;t<r;t++)sum=fma(mid[(row*r+t)*spatial+k],down[t*c+col],sum);
+    output[id]=sum;
+}
+
 // Rank-one sliders are an outer product; no padded matrix tiles or barriers.
 kernel void lora_merge_rank1(device const half* up [[buffer(0)]],
  device const half* down [[buffer(1)]],device half* w [[buffer(2)]],
