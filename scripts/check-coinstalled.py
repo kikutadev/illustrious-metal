@@ -75,11 +75,26 @@ for order in itertools.permutations(range(3)):
             assert len(tensors)==3
             assert torch.equal(next(v for k,v in tensors.items() if k.endswith(".lora_down.weight")),down)
             assert torch.equal(next(v for k,v in tensors.items() if k.endswith(".lora_up.weight")),up)
+        # Same targets twice must append a distinct, ordered patch group.
+        attachment_key="illustrious_native_loras" if i==0 else (an,pi)[i-1].KEY
+        factors={stem+".lora_down.weight":down,stem+".lora_up.weight":up,stem+".alpha":torch.tensor(1.)}
+        first,_=sd.load_lora_for_models(model,None,factors,.25,0)
+        second,_=sd.load_lora_for_models(first,None,factors,-.5,0)
+        zero,_=sd.load_lora_for_models(second,None,factors,0,0)
+        assert not model.get_attachment(attachment_key)
+        assert len(first.get_attachment(attachment_key))==1
+        assert len(second.get_attachment(attachment_key))==len(zero.get_attachment(attachment_key))==2
+        assert tuple(g[-2] for g in second.get_attachment(attachment_key))==(.25,-.5)
+        for malformed in (torch.tensor(float("nan")),torch.ones(2),torch.tensor(1j)):
+            try:sd.load_lora_for_models(second,None,dict(factors,**{stem+".alpha":malformed}),.25,0)
+            except ValueError:pass
+            else:raise AssertionError("malformed alpha accepted")
+        assert len(second.get_attachment(attachment_key))==2
         bad={stem+".lora_down.weight":down,stem+".lora_up.weight":up,"unknown.alpha":torch.tensor(1.)}
         try:sd.load_lora_for_models(model,None,bad,.25,0)
         except ValueError:pass
         else:raise AssertionError("orphan tensor accepted")
-    print("PASS hook order",order,"21 native factor spellings + ordinary MODEL",flush=True)
+    print("PASS hook order",order,"21 native factor spellings + ordered stacks + invalid alpha + ordinary MODEL",flush=True)
 for module in (il,an,pi):
     source=torch.arange(12,dtype=torch.float32)
     independent=torch.ones(5)

@@ -4,7 +4,7 @@ Goal: create beautiful high-resolution character illustrations with the fastest 
 
 ## ComfyUI integration and real-art validation
 
-Python unit suite: 26 passed. Real WAI v17 standard Comfy loader: 14 adapters passed with exact MODEL/CLIP mapping. Full-resolution GPU repeat not yet qualified.
+Python unit suite: 26 passed. Real WAI v17 standard Comfy loader: 14 adapters passed with exact MODEL/CLIP mapping. Revised 768×1024 20-step two-adapter workflow: actual standard and native Comfy graphs produced identical RGB. Co-installation: all six hook orders passed, including 21 factor spellings, repeated targets, negative/zero strength, malformed alpha, ordinary MODEL isolation and borrowed export.
 
 Goal: Mac users can generate through a normal ComfyUI workflow with the native engine, use checkpoint and popular SDXL/Illustrious LoRAs from ComfyUI's model folders, and connect the generated IMAGE to standard preview/save/postprocessing nodes. Preserve the standalone Rust/Metal engine and its low-memory path.
 
