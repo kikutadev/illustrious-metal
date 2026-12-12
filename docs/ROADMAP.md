@@ -11,6 +11,10 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - Publish original artwork only after the owner has explicitly marked that exact image Like in Stock. AI scores, technical success and absence of a rejection are not approval. Keep all other candidates local. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
+## Current pass: native LoRA folding and validation
+
+Reduce per-adapter Metal submission overhead by folding all jobs for a single target in order in one command batch; preserve FP16 rounding after each operation and sticky finite validation. Compare two real stacked LoRAs against the previous engine. Stock is read-only; artwork remains local.
+
 ## Current pass: fold validation on Metal and adapter qualification
 
 Retain upstream safetensors serialization: trial streaming writer showed essentially the same peak RSS and was discarded. Fix storage alias tracking and the co-installed regression import. All six hook orders and 21 native format cases per order passed. Check stored FP16 bits inside all three LoRA merge kernels instead of rescanning the full tensor on the CPU. 63 Rust and 26 Python tests passed. Real WAI v17 Detail Tweaker IL v3 + IL color slider ABBA: startup 12.067/11.589 s before and 9.629/10.731 s after; all four prediction hashes exact. Small timing sample; no general speed claim. Strict Clippy remains non-clean. Stock read-only; generated validation images remain private.
