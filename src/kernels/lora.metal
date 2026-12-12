@@ -17,6 +17,86 @@ kernel void lora_contract_mid(device const float* down [[buffer(0)]],
     output[id]=sum;
 }
 
+// Matrix LoHa: two independent products with an elementwise multiplication.
+// Only threadgroup tiles and a scalar accumulator per output are required.
+inline float lora_tile_dot(device const float* up,device const float* down,
+ threadgroup float (&a)[16][16],threadgroup float (&b)[16][16],
+ uint row,uint col,uint o,uint i,uint rank,uint tid) {
+    float sum=0.f;
+    for(uint t=0;t<rank;t+=16){
+        uint u=t+tid/16,v=t+tid%16;
+        a[tid/16][tid%16]=(u<rank&&col<i)?down[u*i+col]:0.f;
+        b[tid/16][tid%16]=(row<o&&v<rank)?up[row*rank+v]:0.f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint j=0;j<16;j++)sum=fma(b[tid/16][j],a[j][tid%16],sum);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    return sum;
+}
+kernel void lora_merge_hadamard(device const float* a [[buffer(0)]],
+ device const float* b [[buffer(1)]],device const float* c [[buffer(2)]],
+ device const float* d [[buffer(3)]],device half* w [[buffer(4)]],
+ device atomic_uint* bad [[buffer(5)]],constant uint* p [[buffer(6)]],
+ uint2 g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    uint row=g.y*16+tid/16,col=g.x*16+tid%16,o=p[0],i=p[1];
+    threadgroup float ta[16][16],tb[16][16];
+    float x=lora_tile_dot(a,b,ta,tb,row,col,o,i,p[2],tid);
+    float y=lora_tile_dot(c,d,ta,tb,row,col,o,i,p[3],tid);
+    if(row<o&&col<i){uint ix=row*i+col;store_lora_checked(w,ix,half(float(w[ix])+as_type<float>(p[4])*(x*y)),bad);}
+}
+// Direct Kronecker factors, including a spatial kernel in the second factor.
+kernel void lora_merge_kron(device const float* a [[buffer(0)]],
+ device const float* b [[buffer(1)]],device half* w [[buffer(2)]],
+ device atomic_uint* bad [[buffer(3)]],constant uint* p [[buffer(4)]],
+ uint ix [[thread_position_in_grid]]) {
+    if(ix>=p[0])return;
+    uint i=p[1],bo=p[2],bi=p[3],row=ix/i,col=ix%i;
+    float delta=a[(row/bo)*(i/bi)+col/bi]*b[(row%bo)*bi+col%bi];
+    store_lora_checked(w,ix,half(float(w[ix])+as_type<float>(p[4])*delta),bad);
+}
+inline float lora_dot(device const float* up,device const float* down,
+ uint row,uint col,uint i,uint r) {
+    float sum=0.f;
+    for(uint t=0;t<r;t++)sum=fma(up[row*r+t],down[t*i+col],sum);
+    return sum;
+}
+// Match ComfyUI's two normalization conventions: output-axis uses the
+// current base weight norm; input-axis uses the weight with the LoRA delta.
+kernel void lora_dora_norm(device const float* up [[buffer(0)]],
+ device const float* down [[buffer(1)]],device const half* w [[buffer(2)]],
+ device float* norm [[buffer(3)]],constant uint* p [[buffer(4)]],
+ uint group [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    uint o=p[0],i=p[1],r=p[2],spatial=i/p[3],axis=p[4];
+    uint count=axis?i:o*spatial;
+    float alpha=as_type<float>(p[5]),sum=0.f;
+    for(uint j=tid;j<count;j+=256){
+        uint row=axis?group:j/spatial,col=axis?j:group*spatial+j%spatial;
+        float v=float(w[row*i+col]);
+        if(!axis)v+=alpha*lora_dot(up,down,row,col,i,r);
+        sum=fma(v,v,sum);
+    }
+    threadgroup float partial[256];partial[tid]=sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint step=128;step>0;step/=2){
+        if(tid<step)partial[tid]+=partial[tid+step];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if(tid==0)norm[group]=sqrt(partial[0])+0x1p-23f;
+}
+kernel void lora_dora_apply(device const float* up [[buffer(0)]],
+ device const float* down [[buffer(1)]],device half* w [[buffer(2)]],
+ device const float* magnitude [[buffer(3)]],device const float* norm [[buffer(4)]],
+ device atomic_uint* bad [[buffer(5)]],constant uint* p [[buffer(6)]],
+ uint ix [[thread_position_in_grid]]) {
+    uint o=p[0],i=p[1],r=p[2];
+    if(ix>=o*i)return;
+    uint row=ix/i,col=ix%i,g=p[4]?row:col/(i/p[3]);
+    float base=float(w[ix]),strength=as_type<float>(p[6]);
+    float target=(base+as_type<float>(p[5])*lora_dot(up,down,row,col,i,r))*(magnitude[g]/norm[g]);
+    if(!isfinite(norm[g]))atomic_fetch_or_explicit(bad,1u,memory_order_relaxed);
+    store_lora_checked(w,ix,half(strength==1.f?target:base+strength*(target-base)),bad);
+}
+
 // Rank-one sliders are an outer product; no padded matrix tiles or barriers.
 kernel void lora_merge_rank1(device const half* up [[buffer(0)]],
  device const half* down [[buffer(1)]],device half* w [[buffer(2)]],

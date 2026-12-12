@@ -1,5 +1,5 @@
 //! Exact Metal adapter folding and direct output consumption.
-use super::plan::MergeJob;
+use super::plan::{Delta, MergeJob};
 use crate::gpu::Gpu;
 use crate::util::size;
 use anyhow::{bail, ensure, Result};
@@ -75,14 +75,14 @@ pub(super) fn fold_buffer(
     s: f32,
 ) -> Result<()> {
     let bad = g.data(&0u32.to_le_bytes());
-    if let Some(job) = Prepared::new(g, wb, offset, dn, up, None, o, i, r, s)? {
+    if let Some(job) = PairPrepared::new(g, wb, offset, dn, up, None, o, i, r, s, false)? {
         g.run(|c| job.encode(g, c, wb, &bad))?;
         finish(g, &bad)?;
     }
     Ok(())
 }
 
-struct Prepared {
+struct PairPrepared {
     down: Buffer,
     up: Buffer,
     offset: usize,
@@ -90,7 +90,7 @@ struct Prepared {
     half: bool,
 }
 
-impl Prepared {
+impl PairPrepared {
     fn new(
         g: &Gpu,
         wb: &Buffer,
@@ -102,6 +102,7 @@ impl Prepared {
         i: usize,
         r: usize,
         s: f32,
+        force_float: bool,
     ) -> Result<Option<Self>> {
         if s == 0. {
             return Ok(None);
@@ -117,7 +118,8 @@ impl Prepared {
                     .is_some_and(|end| end <= wb.length() as usize),
             "invalid fold buffer span"
         );
-        let half = mid.is_none() && dn.dtype() == Dtype::F16 && up.dtype() == Dtype::F16;
+        let half =
+            !force_float && mid.is_none() && dn.dtype() == Dtype::F16 && up.dtype() == Dtype::F16;
         let (down, up) = if let Some(mid) = mid {
             // Contract Tucker factors into a rank × flattened-input matrix,
             // never a dense output × input delta. Keep the contraction FP32.
@@ -185,6 +187,176 @@ impl Prepared {
     }
 }
 
+// Delta form and update rule are separate; only low-rank operands and
+// a per-axis norm vector are allocated, never a dense delta matrix.
+enum Prepared {
+    Pair(PairPrepared),
+    Hadamard {
+        factors: [Buffer; 4],
+        offset: usize,
+        params: [u32; 5],
+    },
+    Kron {
+        factors: [Buffer; 2],
+        offset: usize,
+        params: [u32; 5],
+    },
+    Dora {
+        pair: PairPrepared,
+        magnitude: Buffer,
+        norm: Buffer,
+        params: [u32; 7],
+    },
+}
+impl Prepared {
+    fn new(g: &Gpu, wb: &Buffer, offset: usize, job: &MergeJob<'_, '_>) -> Result<Option<Self>> {
+        let (o, i, r, s) = (job.o, job.i, job.r, job.s);
+        if s == 0. {
+            return Ok(None);
+        }
+        ensure!(
+            offset % 2 == 0
+                && o.checked_mul(i)
+                    .and_then(|n| n.checked_mul(2))
+                    .and_then(|n| offset.checked_add(n))
+                    .is_some_and(|end| end <= wb.length() as usize),
+            "invalid fold buffer span"
+        );
+        Ok(Some(match &job.delta {
+            Delta::Pair { dn, up, mid } => {
+                let pair = PairPrepared::new(
+                    g,
+                    wb,
+                    offset,
+                    dn,
+                    up,
+                    mid.as_ref(),
+                    o,
+                    i,
+                    r,
+                    s,
+                    job.magnitude.is_some(),
+                )?
+                .expect("nonzero scale");
+                if let Some(m) = &job.magnitude {
+                    let magnitude = float_factor(g, &m.values)?;
+                    let norm = g.alloc(4 * if m.output_axis { o } else { m.channels });
+                    Self::Dora {
+                        pair,
+                        magnitude,
+                        norm,
+                        params: [
+                            o as u32,
+                            i as u32,
+                            r as u32,
+                            m.channels as u32,
+                            u32::from(m.output_axis),
+                            m.alpha.to_bits(),
+                            s.to_bits(),
+                        ],
+                    }
+                } else {
+                    Self::Pair(pair)
+                }
+            }
+            Delta::Hadamard { a, b, c, d } => Self::Hadamard {
+                factors: [
+                    float_factor(g, a)?,
+                    float_factor(g, b)?,
+                    float_factor(g, c)?,
+                    float_factor(g, d)?,
+                ],
+                offset,
+                params: [
+                    o as u32,
+                    i as u32,
+                    r as u32,
+                    d.shape()[0] as u32,
+                    s.to_bits(),
+                ],
+            },
+            Delta::Kron { a, b } => Self::Kron {
+                factors: [float_factor(g, a)?, float_factor(g, b)?],
+                offset,
+                params: [
+                    (o * i) as u32,
+                    i as u32,
+                    b.shape()[0] as u32,
+                    b.shape()[1..].iter().product::<usize>() as u32,
+                    s.to_bits(),
+                ],
+            },
+        }))
+    }
+    fn encode(&self, g: &Gpu, c: &CommandBufferRef, wb: &Buffer, bad: &Buffer) {
+        match self {
+            Self::Pair(pair) => pair.encode(g, c, wb, bad),
+            Self::Hadamard {
+                factors,
+                offset,
+                params,
+            } => {
+                let [o, i, ..] = *params;
+                g.encode_offsets(
+                    c,
+                    "lora_merge_hadamard",
+                    &[&factors[0], &factors[1], &factors[2], &factors[3], wb, bad],
+                    &[0, 0, 0, 0, *offset, 0],
+                    params,
+                    size((i as usize).div_ceil(16), (o as usize).div_ceil(16)),
+                    256,
+                    true,
+                );
+            }
+            Self::Kron {
+                factors,
+                offset,
+                params,
+            } => {
+                g.encode_offsets(
+                    c,
+                    "lora_merge_kron",
+                    &[&factors[0], &factors[1], wb, bad],
+                    &[0, 0, *offset, 0],
+                    params,
+                    size(params[0] as usize, 1),
+                    256,
+                    false,
+                );
+            }
+            Self::Dora {
+                pair,
+                magnitude,
+                norm,
+                params,
+            } => {
+                let [o, i, _, channels, axis, ..] = *params;
+                let groups = if axis == 1 { o } else { channels };
+                g.encode_offsets(
+                    c,
+                    "lora_dora_norm",
+                    &[&pair.up, &pair.down, wb, norm],
+                    &[0, 0, pair.offset, 0],
+                    params,
+                    size(groups as usize, 1),
+                    256,
+                    true,
+                );
+                g.encode_offsets(
+                    c,
+                    "lora_dora_apply",
+                    &[&pair.up, &pair.down, wb, magnitude, norm, bad],
+                    &[0, 0, pair.offset, 0, 0, 0],
+                    params,
+                    size(o as usize * i as usize, 1),
+                    256,
+                    false,
+                );
+            }
+        }
+    }
+}
+
 fn finish(g: &Gpu, bad: &Buffer) -> Result<()> {
     g.flush()?;
     ensure!(
@@ -209,18 +381,7 @@ pub(super) fn fold_jobs(
             let offset = (job.w.data().as_ptr() as usize)
                 .checked_sub(base.as_ptr() as usize)
                 .ok_or_else(|| anyhow::anyhow!("invalid fold offset"))?;
-            if let Some(p) = Prepared::new(
-                g,
-                wb,
-                offset,
-                &job.dn,
-                &job.up,
-                job.mid.as_ref(),
-                job.o,
-                job.i,
-                job.r,
-                job.s,
-            )? {
+            if let Some(p) = Prepared::new(g, wb, offset, job)? {
                 prepared.push(p);
             }
         }
@@ -239,6 +400,136 @@ pub(super) fn fold_jobs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn typed_deltas_and_magnitude_match_cpu_in_ordered_stack() -> Result<()> {
+        use super::super::plan::Magnitude;
+        let (o, i, r) = (4, 6, 2);
+        let values = |n: usize| {
+            (0..n)
+                .map(|j| (j as i32 % 7 - 3) as f32 / 16.)
+                .collect::<Vec<_>>()
+        };
+        let a = values(o * r);
+        let b = values(r * i);
+        let c = values(o * r).into_iter().rev().collect::<Vec<_>>();
+        let d = values(r * i).into_iter().rev().collect::<Vec<_>>();
+        let ka = values(2 * 2);
+        let kb = values(2 * 3);
+        let mag = [0.25f32, 0.5, 0.75, 1.];
+        let initial = values(o * i);
+        let bits = initial
+            .iter()
+            .map(|&v| half::f16::from_f32(v).to_bits())
+            .collect::<Vec<_>>();
+        let base = crate::util::bytes(&bits);
+        let round = |v: f32| half::f16::from_f32(v).to_f32();
+        let mut expected = initial.clone();
+        for row in 0..o {
+            for col in 0..i {
+                let ix = row * i + col;
+                let dot = |up: &[f32], dn: &[f32]| {
+                    (0..r)
+                        .map(|t| up[row * r + t] * dn[t * i + col])
+                        .sum::<f32>()
+                };
+                expected[ix] = round(expected[ix] + 0.75 * dot(&a, &b) * dot(&c, &d));
+                expected[ix] = round(
+                    expected[ix] - 0.5 * ka[(row / 2) * 2 + col / 3] * kb[(row % 2) * 3 + col % 3],
+                );
+            }
+            let norm = expected[row * i..(row + 1) * i]
+                .iter()
+                .map(|v| v * v)
+                .sum::<f32>()
+                .sqrt()
+                + f32::EPSILON;
+            for v in &mut expected[row * i..(row + 1) * i] {
+                *v = round(*v + 0.5 * (*v * mag[row] / norm - *v));
+            }
+        }
+        // Use explicit views (the test exercises both encoder configurations).
+        let a = TensorView::new(Dtype::F32, vec![o, r], crate::util::bytes(&a))?;
+        let b = TensorView::new(Dtype::F32, vec![r, i], crate::util::bytes(&b))?;
+        let c = TensorView::new(Dtype::F32, vec![o, r], crate::util::bytes(&c))?;
+        let d = TensorView::new(Dtype::F32, vec![r, i], crate::util::bytes(&d))?;
+        let ka = TensorView::new(Dtype::F32, vec![2, 2], crate::util::bytes(&ka))?;
+        let kb = TensorView::new(Dtype::F32, vec![2, 3], crate::util::bytes(&kb))?;
+        let w = TensorView::new(Dtype::F16, vec![o, i], base)?;
+        let m = TensorView::new(Dtype::F32, vec![o, 1], crate::util::bytes(&mag))?;
+        let jobs = [
+            MergeJob {
+                key: "test".into(),
+                w: w.clone(),
+                delta: Delta::Hadamard {
+                    a: a.clone(),
+                    b: b.clone(),
+                    c,
+                    d,
+                },
+                magnitude: None,
+                o,
+                i,
+                r,
+                s: 0.75,
+            },
+            MergeJob {
+                key: "test".into(),
+                w: w.clone(),
+                delta: Delta::Kron { a: ka, b: kb },
+                magnitude: None,
+                o,
+                i,
+                r: 0,
+                s: -0.5,
+            },
+            MergeJob {
+                key: "test".into(),
+                w,
+                delta: Delta::Pair {
+                    dn: b,
+                    up: a,
+                    mid: None,
+                },
+                magnitude: Some(Magnitude {
+                    values: m,
+                    alpha: 0.,
+                    output_axis: true,
+                    channels: i,
+                }),
+                o,
+                i,
+                r,
+                s: 0.5,
+            },
+        ];
+        for shared in [false, true] {
+            let g = Gpu::new(crate::gpu::GpuConfig {
+                shared_encoder: shared,
+                dependency_barriers: shared,
+                ..Default::default()
+            })?;
+            let all = g.data(base);
+            fold_jobs(&g, &all, base, &jobs)?;
+            let one = g.data(base);
+            for job in &jobs {
+                fold_jobs(&g, &one, base, std::slice::from_ref(job))?;
+            }
+            let read = |b: &Buffer| unsafe {
+                std::slice::from_raw_parts(b.contents().cast::<u8>(), base.len()).to_vec()
+            };
+            assert_eq!(read(&all), read(&one));
+            let got = read(&all);
+            for (raw, reference) in got.chunks_exact(2).zip(&expected) {
+                let actual = half::f16::from_bits(u16::from_le_bytes([raw[0], raw[1]])).to_f32();
+                assert!(
+                    (actual - reference).abs() <= 0.00025,
+                    "{actual} != {reference}"
+                );
+            }
+            assert_ne!(got, base);
+        }
+        Ok(())
+    }
     #[test]
     fn locon_mid_matches_explicit_contraction_in_ordered_stack() -> Result<()> {
         let g = Gpu::new(crate::gpu::GpuConfig::default())?;
@@ -298,9 +589,12 @@ mod tests {
             jobs.push(MergeJob {
                 key: "test".into(),
                 w: TensorView::new(Dtype::F16, vec![o, c, 2, 3], &base)?,
-                dn: TensorView::new(Dtype::F16, vec![r, c, 1, 1], &dn)?,
-                up: up.clone(),
-                mid: Some(TensorView::new(Dtype::BF16, vec![r, r, 2, 3], &md)?),
+                delta: Delta::Pair {
+                    dn: TensorView::new(Dtype::F16, vec![r, c, 1, 1], &dn)?,
+                    up: up.clone(),
+                    mid: Some(TensorView::new(Dtype::BF16, vec![r, r, 2, 3], &md)?),
+                },
+                magnitude: None,
                 o,
                 i,
                 r,
@@ -339,9 +633,8 @@ mod tests {
                 jobs.push(MergeJob {
                     key: "test".into(),
                     w: TensorView::new(Dtype::F16, vec![5, 7], &base)?,
-                    dn,
-                    up,
-                    mid: None,
+                    delta: Delta::Pair { dn, up, mid: None },
+                    magnitude: None,
                     o: 5,
                     i: 7,
                     r: 3,

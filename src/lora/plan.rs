@@ -202,16 +202,69 @@ fn dimensions(
     );
     Ok((o, i, d[0]))
 }
+pub(super) enum Delta<'b> {
+    Pair {
+        dn: TensorView<'b>,
+        up: TensorView<'b>,
+        mid: Option<TensorView<'b>>,
+    },
+    Hadamard {
+        a: TensorView<'b>,
+        b: TensorView<'b>,
+        c: TensorView<'b>,
+        d: TensorView<'b>,
+    },
+    Kron {
+        a: TensorView<'b>,
+        b: TensorView<'b>,
+    },
+}
+
+pub(super) struct Magnitude<'b> {
+    pub(super) values: TensorView<'b>,
+    pub(super) alpha: f32,
+    pub(super) output_axis: bool,
+    pub(super) channels: usize,
+}
+
 pub(super) struct MergeJob<'a, 'b> {
     pub(super) key: String,
     pub(super) w: TensorView<'a>,
-    pub(super) dn: TensorView<'b>,
-    pub(super) up: TensorView<'b>,
-    pub(super) mid: Option<TensorView<'b>>,
+    pub(super) delta: Delta<'b>,
+    pub(super) magnitude: Option<Magnitude<'b>>,
     pub(super) o: usize,
     pub(super) i: usize,
     pub(super) r: usize,
     pub(super) s: f32,
+}
+impl MergeJob<'_, '_> {
+    pub(super) fn format(&self) -> &'static str {
+        match &self.delta {
+            Delta::Pair { .. } if self.magnitude.is_some() => "dora",
+            Delta::Pair { mid: Some(_), .. } => "locon",
+            Delta::Pair { .. } => "lora",
+            Delta::Hadamard { .. } => "loha",
+            Delta::Kron { .. } => "lokr",
+        }
+    }
+}
+fn float_tensor(t: &TensorView) -> bool {
+    matches!(t.dtype(), Dtype::F16 | Dtype::BF16 | Dtype::F32)
+}
+fn matrix_pair(a: &TensorView, b: &TensorView, o: usize, i: usize) -> Result<usize> {
+    let (a, b) = (a.shape(), b.shape());
+    ensure!(
+        a.len() == 2 && b.len() == 2 && a[0] == o && b[1] == i && a[1] > 0 && a[1] == b[0],
+        "invalid matrix factors"
+    );
+    let r = a[1];
+    ensure!(
+        [o, i]
+            .iter()
+            .all(|&v| v.checked_mul(r).is_some_and(|n| n <= u32::MAX as usize)),
+        "factor size overflow"
+    );
+    Ok(r)
 }
 
 // The SDXL checkpoint stores CLIP-G attention Q/K/V as a single matrix.
@@ -296,7 +349,7 @@ pub(super) fn adapter_jobs_with_aliases<'a, 'b>(
     let mut used = std::collections::HashSet::new();
     let mut destinations = std::collections::HashSet::new();
     for k in ad.names() {
-        let Some((n, up_suffix)) = [
+        let pair = [
             (".lora_down.weight", ".lora_up.weight"),
             (".lora_A.weight", ".lora_B.weight"),
             (".lora_A.default.weight", ".lora_B.default.weight"),
@@ -309,7 +362,14 @@ pub(super) fn adapter_jobs_with_aliases<'a, 'b>(
             ),
         ]
         .into_iter()
-        .find_map(|(down, up)| k.strip_suffix(down).map(|n| (n, up))) else {
+        .find_map(|(down, up)| k.strip_suffix(down).map(|n| (n, up)));
+        let (n, kind, up_suffix) = if let Some((n, up)) = pair {
+            (n, 0, up)
+        } else if let Some(n) = k.strip_suffix(".hada_w1_a") {
+            (n, 1, "")
+        } else if let Some(n) = k.strip_suffix(".lokr_w1") {
+            (n, 2, "")
+        } else {
             continue;
         };
         let name = adapter_alias(n);
@@ -320,13 +380,17 @@ pub(super) fn adapter_jobs_with_aliases<'a, 'b>(
             destinations.insert((target, slice)),
             "duplicate target {target}"
         );
-        let dn = ad.tensor(k)?;
-        let un = format!("{n}{up_suffix}");
-        let up = ad.tensor(&un)?;
-        let an = format!("{n}.alpha");
-        let alpha = if names.contains(an.as_str()) {
-            used.insert(an.clone());
-            Some(scale(ad.tensor(&an)?)?)
+        let mut take = |suffix: &str| -> Result<TensorView<'b>> {
+            let key = format!("{n}{suffix}");
+            let tensor = ad
+                .tensor(&key)
+                .with_context(|| format!("missing factor {key}"))?;
+            used.insert(key);
+            Ok(tensor)
+        };
+        let has = |suffix: &str| names.contains(format!("{n}{suffix}").as_str());
+        let alpha = if has(".alpha") {
+            Some(scale(take(".alpha")?)?)
         } else {
             None
         };
@@ -346,29 +410,104 @@ pub(super) fn adapter_jobs_with_aliases<'a, 'b>(
         } else {
             full
         };
-        let mn = format!("{n}.lora_mid.weight");
-        let mid = if names.contains(mn.as_str()) {
-            used.insert(mn.clone());
-            Some(ad.tensor(&mn)?)
+        let bshape = w.shape();
+        ensure!(
+            w.dtype() == Dtype::F16 && matches!(bshape.len(), 2 | 4),
+            "unsupported adapter base"
+        );
+        let o = bshape[0];
+        let i = bshape[1..].iter().product::<usize>();
+        ensure!(
+            o > 0 && i > 0 && o.checked_mul(i).is_some_and(|n| n <= u32::MAX as usize),
+            "invalid base dimensions"
+        );
+        let (delta, r) = match kind {
+            0 => {
+                let dn = take(&k[n.len()..])?;
+                let up = take(up_suffix)?;
+                let mid = if has(".lora_mid.weight") {
+                    Some(take(".lora_mid.weight")?)
+                } else {
+                    None
+                };
+                let (_, _, r) = dimensions(&w, &dn, &up, mid.as_ref())?;
+                (Delta::Pair { dn, up, mid }, r)
+            }
+            1 => {
+                let a = take(".hada_w1_a")?;
+                let b = take(".hada_w1_b")?;
+                let c = take(".hada_w2_a")?;
+                let d = take(".hada_w2_b")?;
+                ensure!(
+                    [&a, &b, &c, &d].into_iter().all(float_tensor),
+                    "invalid LoHa dtype"
+                );
+                let r = matrix_pair(&a, &b, o, i)?;
+                matrix_pair(&c, &d, o, i)?;
+                (Delta::Hadamard { a, b, c, d }, r)
+            }
+            _ => {
+                let a = take(".lokr_w1")?;
+                let b = take(".lokr_w2")?;
+                let x = a.shape();
+                let y = b.shape();
+                ensure!(
+                    float_tensor(&a)
+                        && float_tensor(&b)
+                        && x.len() == 2
+                        && y.len() == bshape.len()
+                        && x.iter().chain(y).all(|&v| v > 0)
+                        && x[0].checked_mul(y[0]) == Some(o)
+                        && x[1].checked_mul(y[1]) == Some(bshape[1])
+                        && y[2..] == bshape[2..],
+                    "invalid direct LoKr factors"
+                );
+                (Delta::Kron { a, b }, 0)
+            }
+        };
+        let magnitude = if has(".dora_scale") {
+            ensure!(
+                matches!(delta, Delta::Pair { .. }),
+                "DoRA with non-pair delta unsupported"
+            );
+            let values = take(".dora_scale")?;
+            let mut out_shape = vec![1; bshape.len()];
+            out_shape[0] = o;
+            let mut in_shape = vec![1; bshape.len()];
+            in_shape[1] = bshape[1];
+            let output_axis = values.shape() == out_shape;
+            ensure!(
+                float_tensor(&values) && (output_axis || (o != 1 && values.shape() == in_shape)),
+                "unsupported DoRA magnitude shape"
+            );
+            Some(Magnitude {
+                values,
+                alpha: alpha.unwrap_or(r as f32) / r as f32,
+                output_axis,
+                channels: bshape[1],
+            })
         } else {
             None
         };
-        let (o, i, r) = dimensions(&w, &dn, &up, mid.as_ref())?;
         let strength = if target.starts_with("model.diffusion_model.") {
             strengths.0
         } else {
             strengths.1
         };
-        let s = strength * alpha.unwrap_or(r as f32) / r as f32;
-        ensure!(s.is_finite(), "nonfinite scale");
-        used.insert(k.to_string());
-        used.insert(un);
+        let s = if magnitude.is_some() || r == 0 {
+            strength
+        } else {
+            strength * alpha.unwrap_or(r as f32) / r as f32
+        };
+        ensure!(
+            s.is_finite() && magnitude.as_ref().is_none_or(|m| m.alpha.is_finite()),
+            "nonfinite scale"
+        );
         jobs.push(MergeJob {
             key: target.to_string(),
             w,
-            dn,
-            up,
-            mid,
+            delta,
+            magnitude,
             o,
             i,
             r,

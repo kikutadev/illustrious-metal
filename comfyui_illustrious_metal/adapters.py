@@ -79,12 +79,15 @@ def canonical_alias(stem,unet,clip):
 
 
 def normalize_adapter(weights,unet,clip,include_clip):
-    """Fail closed on incomplete/duplicate pairs, preserving the exact factors."""
+    """Fail closed on incomplete/duplicate deltas, preserving exact factors."""
     used=set();destinations=set();out={}
-    for key,value in weights.items():
-        for down,up in PAIR_SUFFIXES:
-            if not key.endswith(down):continue
-            stem=key[:-len(down)]
+    formats=(*((d,(d,u),(".lora_down.weight",".lora_up.weight"),"pair") for d,u in PAIR_SUFFIXES),
+             (".hada_w1_a",(".hada_w1_a",".hada_w1_b",".hada_w2_a",".hada_w2_b"),(".hada_w1_a",".hada_w1_b",".hada_w2_a",".hada_w2_b"),"loha"),
+             (".lokr_w1",(".lokr_w1",".lokr_w2"),(".lokr_w1",".lokr_w2"),"lokr"))
+    for key in weights:
+        for marker,required,canonical,kind in formats:
+            if not key.endswith(marker):continue
+            stem=key[:-len(marker)]
             scope,alias,target=canonical_alias(stem,unet,clip)
             if not isinstance(target,str):
                 raise ValueError("Unsupported sliced SDXL LoRA target: "+stem)
@@ -92,9 +95,11 @@ def normalize_adapter(weights,unet,clip,include_clip):
             if destination in destinations:
                 raise ValueError("Duplicate SDXL LoRA target: "+stem)
             destinations.add(destination)
-            up_name=stem+up
-            if up_name not in weights:raise ValueError("Missing SDXL LoRA up factor: "+stem)
-            used.update((key,up_name))
+            if scope=="clip" and kind!="pair":
+                raise ValueError("Non-pair CLIP adapters are not supported by the Comfy bridge")
+            if any(stem+s not in weights for s in required):
+                raise ValueError("Missing SDXL adapter factor: "+stem)
+            used.update(stem+s for s in required)
             alpha=stem+".alpha"
             if alpha in weights:
                 value_alpha=weights[alpha]
@@ -102,14 +107,15 @@ def normalize_adapter(weights,unet,clip,include_clip):
                         or value_alpha.is_complex() or not math.isfinite(float(value_alpha.item()))):
                     raise ValueError("Invalid SDXL LoRA alpha: "+stem)
                 used.add(alpha)
-            mid=stem+".lora_mid.weight"
-            if mid in weights:
-                if scope!="model":raise ValueError("LoCon mid is only supported for U-Net convolutions: "+stem)
-                used.add(mid)
+            extras=[]
+            for suffix in (".lora_mid.weight",".dora_scale"):
+                if stem+suffix in weights:
+                    if scope!="model" or kind!="pair":raise ValueError("Unsupported SDXL adapter combination: "+stem)
+                    extras.append(suffix)
+                    used.add(stem+suffix)
             if scope=="model" or include_clip:
-                if mid in weights:out[alias+".lora_mid.weight"]=weights[mid]
-                out[alias+".lora_down.weight"]=value
-                out[alias+".lora_up.weight"]=weights[up_name]
+                for src,dest in zip(required,canonical):out[alias+dest]=weights[stem+src]
+                for suffix in extras:out[alias+suffix]=weights[stem+suffix]
                 if alpha in weights:out[alias+".alpha"]=weights[alpha]
             break
     if not destinations or used!=set(weights):
@@ -170,12 +176,36 @@ def collect_native_lora(patches, shapes, strength, strength_model):
         if not isinstance(key,str) or name not in shapes:
             raise ValueError(f"Unsupported native MODEL patch target: {name}")
         accepted.append(key)
-        if type(patch) is not LoRAAdapter:
-            raise ValueError(f"Unsupported native MODEL adapter: {type(patch).__name__}")
-        up, down, alpha, mid, dora, reshape = patch.weights
-        if dora is not None or reshape is not None:
-            raise ValueError("Native MODEL does not support DoRA/reshape")
         base=shapes[name]
+        if type(patch) is not LoRAAdapter:
+            # Import only on the non-pair path, preserving ordinary loader
+            # compatibility and rejecting subclasses with custom behavior.
+            if type(patch).__name__ not in ("LoHaAdapter","LoKrAdapter"):
+                raise ValueError(f"Unsupported native MODEL adapter: {type(patch).__name__}")
+            from comfy.weight_adapter.loha import LoHaAdapter
+            from comfy.weight_adapter.lokr import LoKrAdapter
+            if type(patch) is LoHaAdapter:
+                a,b,alpha,c,d,t1,t2,dora=patch.weights
+                o,i=base[0],math.prod(base[1:])
+                def pair(x,y):
+                    return x.ndim==y.ndim==2 and x.shape[0]==o and y.shape[1]==i and x.shape[1]==y.shape[0]>0
+                if any(v is not None for v in (t1,t2,dora)) or not pair(a,b) or not pair(c,d):
+                    raise ValueError("Unsupported native LoHa factors")
+                factors=list(zip((".hada_w1_a",".hada_w1_b",".hada_w2_a",".hada_w2_b"),(a,b,c,d)))
+            elif type(patch) is LoKrAdapter:
+                a,b,alpha,*extra=patch.weights
+                if (any(v is not None for v in extra) or a is None or b is None
+                    or a.ndim!=2 or b.ndim!=len(base) or min(*a.shape,*b.shape)<=0
+                    or a.shape[0]*b.shape[0]!=base[0] or a.shape[1]*b.shape[1]!=base[1] or tuple(b.shape[2:])!=base[2:]):
+                    raise ValueError("Unsupported native direct LoKr factors")
+                factors=[(".lokr_w1",a),(".lokr_w2",b)]
+            else:
+                raise ValueError(f"Unsupported native MODEL adapter: {type(patch).__name__}")
+            export_patch(tensors,name,factors,alpha,strength)
+            continue
+        up, down, alpha, mid, dora, reshape = patch.weights
+        if reshape is not None:
+            raise ValueError("Native MODEL does not support reshape")
         if down.ndim<2 or up.ndim<2:
             raise ValueError(f"Unsupported native LoRA factor rank for {name}")
         if mid is not None:
@@ -192,20 +222,30 @@ def collect_native_lora(patches, shapes, strength, strength_model):
                 or down.shape[0]<=0 or up.shape[1]!=down.shape[0]
                 or any(v!=1 for v in up.shape[2:])):
             raise ValueError(f"Unsupported native LoRA shape for {name}")
-        stem="lora_unet_"+name[len("diffusion_model."):-len(".weight")].replace(".","_")
         factors=[(".lora_up.weight",up),(".lora_down.weight",down)]
         if mid is not None:factors.append((".lora_mid.weight",mid))
-        for suffix, value in factors:
-            if value.dtype not in (torch.float16,torch.bfloat16,torch.float32):
-                raise ValueError("Unsupported native LoRA dtype")
-            if strength!=0:
-                tensors[stem+suffix]=value.detach()
-        if alpha is not None:
-            if not math.isfinite(float(alpha)):
-                raise ValueError("Nonfinite native LoRA alpha")
-            if strength!=0:
-                tensors[stem+".alpha"]=torch.tensor(float(alpha),dtype=torch.float32)
+        if dora is not None:
+            out_shape=(base[0],*(1,)*(len(base)-1))
+            in_shape=(1,base[1],*(1,)*(len(base)-2))
+            if tuple(dora.shape)!=out_shape and (base[0]==1 or tuple(dora.shape)!=in_shape):
+                raise ValueError("Unsupported native DoRA magnitude shape")
+            factors.append((".dora_scale",dora))
+        export_patch(tensors,name,factors,alpha,strength)
     return accepted,tensors
+
+
+def export_patch(tensors,name,factors,alpha,strength):
+    stem="lora_unet_"+name[len("diffusion_model."):-len(".weight")].replace(".","_")
+    for suffix,value in factors:
+        if value.dtype not in (torch.float16,torch.bfloat16,torch.float32):
+            raise ValueError("Unsupported native adapter dtype")
+        if strength!=0:
+            tensors[stem+suffix]=value.detach()
+    if alpha is not None:
+        if not math.isfinite(float(alpha)):
+            raise ValueError("Nonfinite native adapter alpha")
+        if strength!=0:
+            tensors[stem+".alpha"]=torch.tensor(float(alpha),dtype=torch.float32)
 
 
 def export_tensors(tensors):

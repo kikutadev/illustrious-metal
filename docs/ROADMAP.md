@@ -4,7 +4,24 @@ Goal: create beautiful high-resolution character illustrations with the fastest 
 
 ## Current pass: composable adapter deltas and VAE qualification
 
-Replace pair-only merge plans with typed delta forms, keeping ordinary LoRA kernels and per-adapter FP16 rounding. Add bounded-memory DoRA, matrix LoHa and direct-factor LoKr with strict shape validation and real ComfyUI reference comparisons; reject unsupported variants explicitly. Qualify the pending VAE packing/streaming branch against main at 1024×1536 and batched encoding before integration. Run regression tests and a real checkpoint predictor comparison, then document measured outcomes and remaining unsupported forms.
+Completed 2026-12-13. Typed delta forms (pair, Hadamard, Kronecker) and a separate magnitude normalization rule replace the pair-only plan. Preserve ordinary LoRA kernels, ordered FP16 rounding, shape/dtype checks and one weight buffer per target. DoRA supports ComfyUI's output-axis base norm and input-axis updated-weight norm; its two Metal passes allocate only one axis-size norm vector. Matrix LoHa uses two threadgroup-tiled products; direct LoKr computes each Kronecker element in place. No full FP32 delta allocation. The Comfy bridge preserves factors and rejects advanced CLIP forms, Tucker LoHa, decomposed LoKr and non-pair DoRA; these variants are not qualified.
+
+Actual installed ComfyUI, WAI v17 first convolution, synthetic factors (FP16/BF16/F32): 20 offline reference comparisons at 0, +0.75, -0.5 and +1; 19 exact, one input-axis DoRA case differs by at most 0.0001220703125 (relative tolerance 0.0011 plus absolute 2e-6). Zero alpha DoRA still applies magnitude; zero strength leaves the base unchanged. Invalid factors, clone isolation, zero strength validation and mixed ordered stack tested. The mixed LoHa/DoRA/LoKr stack plus real Color Temperature Slider produced the same native predictor bytes as an equivalent ordinary adapter on both the old and new engine (SHA256 efd6199ed0e2f12ce18f0d5629db02d6162f96d1cd2404ada9638c6ee4c53d4d). LoCon stacked real predictor also exact. Four distributed ordinary adapters (Detail Tweaker XL, Anime Screencap IL v3, Smooth Booster v4, Color Slider) mapped fully through the actual standard Comfy loader. Rust 66 / Python 27 tests pass. Distributed advanced adapters and full advanced image graphs remain to be qualified. Reproduce with `scripts/check-adapter-algebra.py`, `scripts/check-locon.py`, `scripts/check-standard-loras.py`.
+
+Bound the pointwise convolution FP16 cast buffer to one row tile instead of a full activation; keep original GEMM tile selection, offsets and arithmetic. Adopt only the streaming frame IO part of the previous VAE research branch. The one-time attention Q/K/V packing trial was exact but did not reduce peak allocation or establish speed benefit, so it was not adopted.
+
+M1 Max, WAI v17, deterministic identical inputs, baseline b72bd0c vs candidate; ABBA per row. Times are measured seconds, not a statistically established speedup. Metal peaks are sampled Metal allocated bytes, not system RSS.
+
+| Workload | Baseline Metal bytes | Candidate Metal bytes | Baseline seconds | Candidate seconds |
+|---|---:|---:|---|---|
+| VAE decode 1024×1536 | 3694854144 | 3309633536 | 2.752, 2.770 | 2.762, 1.964 |
+| VAE decode 2048×2048 | 9735962624 | 8680308736 | 8.316, 8.884 | 8.818, 8.055 |
+| Complete 1024×1536 render | 3694854144 | 3309633536 | 18.848, 17.200 | 18.077, 17.582 |
+| VAE encode 16×512×768 | 792887296 | 792887296 | 5.527, 5.525 | 5.543, 4.790 |
+
+All corresponding FP32 RGB/latent outputs bit-identical. Full render: gallery-rain profile, seed 931277, CFG 4.5, four DPM++ 2M Karras steps, Color Slider 0.5 / CLIP 0; exact PNG c98038f467f09aca5cb14afe2ef6db60fcbc7d36afb514a63fde07e803e56e51 and latent 16ae0724fd565db8c30559f35d5f7216a682693a81647ade6bfdf6a418aab3a2. Decode-only 2048×2048 saves 1055653888 B (~1.0 GiB, 10.84%); no 2048×2048 full diffusion claim. Encode batch max RSS 214679552/214614016 B baseline vs 63553536/64208896 B candidate; process peak physical footprint 1127400360/1046135768 vs 889062216/890569544 B. Candidate staging buffer 4718592 B independent of batch count. An earlier one-pair encode comparison was 4.724 vs 5.520 s, so no blanket speedup claim. Reproduce with `scripts/check-vae-peak.py` and `scripts/check-render-builds.py`; technical outputs automatically removed.
+
+Next: factorized LoKr, Tucker LoHa and advanced CLIP validation; reduce high-resolution attention/FFN traffic without changing output; longer multi-checkpoint full renders and real advanced adapter art regression. The present default changes improve measured memory; speed gains are not established.
 
 ## Current pass: generalized convolution adapter folding and high-resolution memory
 

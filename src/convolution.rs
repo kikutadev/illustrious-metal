@@ -202,19 +202,12 @@ impl Model<'_> {
             && self.options.compute.fragments
             && !(self.options.compute.wide && ci % 64 == 0)
         {
-            let buf = self.g.scratch("half_linear", x.n() * 2);
-            self.g.run(|cmd| {
-                self.g.encode(
-                    cmd,
-                    "cast_half",
-                    &[x.buffer(), &buf],
-                    &[x.n() as u32],
-                    size(x.n(), 1),
-                    256,
-                    false,
-                )
-            })?;
-            Some(buf)
+            // Pointwise projections use a bounded row tile rather than a
+            // retained FP16 copy of the full-resolution activation.
+            Some(
+                self.g
+                    .scratch("half_linear", rows_per_dispatch.min(oh * ow) * ci * 2),
+            )
         } else {
             None
         };
@@ -310,11 +303,25 @@ impl Model<'_> {
                             );
                         } else if let Some(ref half) = half_input {
                             let launch = half_gemm(&self.options.compute, rows, co, ci);
-                            self.g.encode(
+                            let count = rows * ci;
+                            self.g.encode_offsets(
+                                cmd,
+                                "cast_half",
+                                &[x.buffer(), half],
+                                &[base * ci * 4, 0],
+                                &[count as u32],
+                                size(count, 1),
+                                256,
+                                false,
+                            );
+                            // Tile-local pointwise geometry, global NHWC output.
+                            let local = [rows, 1, ci, co, 1, 1, 0, 1, rows, 1, 0].map(|v| v as u32);
+                            self.g.encode_offsets(
                                 cmd,
                                 launch.kernel,
                                 &[half, wb, b, y.buffer()],
-                                &p,
+                                &[0, 0, 0, base * co * 4],
+                                &local,
                                 launch.grid(rows, co),
                                 launch.threads,
                                 true,

@@ -23,7 +23,7 @@ use fold::fold_jobs;
 #[cfg(test)]
 use fold::fold_weight;
 #[cfg(test)]
-use plan::{adapter_alias, alias, scale};
+use plan::{adapter_alias, alias, scale, Delta};
 use plan::{adapter_jobs, adapter_jobs_with_aliases, checkpoint_aliases, MergeJob};
 
 /// A private, file-backed overlay. Clean file pages can be reclaimed; only
@@ -172,12 +172,13 @@ pub(crate) fn inspect_lora(
     Ok(json!({
         "adapter_tensors": ad.names().len(),
         "targets": jobs.len(),
-        "locon_targets": jobs.iter().filter(|j| j.mid.is_some()).count(),
+        "locon_targets": jobs.iter().filter(|j| j.format()=="locon").count(),
+        "formats": jobs.iter().fold(std::collections::BTreeMap::<&str,usize>::new(), |mut m,j| { *m.entry(j.format()).or_default()+=1; m }),
         "unet_targets": unet,
         "clip_l_targets": clip_l,
         "clip_g_targets": clip_g,
-        "min_rank": jobs.iter().map(|j| j.r).min(),
-        "max_rank": jobs.iter().map(|j| j.r).max(),
+        "min_rank": jobs.iter().filter(|j|j.r!=0).map(|j| j.r).min(),
+        "max_rank": jobs.iter().filter(|j|j.r!=0).map(|j| j.r).max(),
         "strength": strength,
         "validation": "tensor_mapping_shapes_dtypes_alpha_only"
     }))
@@ -490,14 +491,16 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         let MergeJob {
             w,
-            dn,
-            up,
+            delta: Delta::Pair { dn, up, .. },
             o,
             i,
             r,
             s,
             ..
-        } = &jobs[0];
+        } = &jobs[0]
+        else {
+            panic!("expected pair")
+        };
         assert_eq!(
             w.data().as_ptr() as usize - base.tensor(key)?.data().as_ptr() as usize,
             8
