@@ -6,27 +6,37 @@ use metal::Buffer;
 use safetensors::tensor::TensorView;
 use safetensors::Dtype;
 
-fn float_data(t: &TensorView) -> Result<Vec<f32>> {
-    let v: Vec<f32> = match t.dtype() {
-        Dtype::F16 => t
-            .data()
-            .chunks_exact(2)
-            .map(|b| half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
-            .collect(),
-        Dtype::BF16 => t
-            .data()
-            .chunks_exact(2)
-            .map(|b| half::bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
-            .collect(),
-        Dtype::F32 => t
-            .data()
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-            .collect(),
+/// Convert directly into the allocation consumed by Metal. F32 input is
+/// already in the required representation and needs only a validated upload.
+fn float_factor(g: &Gpu, t: &TensorView) -> Result<Buffer> {
+    if t.dtype() == Dtype::F32 {
+        ensure!(
+            t.data()
+                .chunks_exact(4)
+                .all(|b| f32::from_le_bytes(b.try_into().unwrap()).is_finite()),
+            "nonfinite adapter weights"
+        );
+        return Ok(g.data(t.data()));
+    }
+    let convert: fn(u16) -> f32 = match t.dtype() {
+        Dtype::F16 => |v| half::f16::from_bits(v).to_f32(),
+        Dtype::BF16 => |v| half::bf16::from_bits(v).to_f32(),
         _ => bail!("unsupported adapter dtype"),
     };
-    ensure!(v.iter().all(|v| v.is_finite()), "nonfinite adapter weights");
-    Ok(v)
+    let buffer = g.alloc(
+        t.data()
+            .len()
+            .checked_mul(2)
+            .ok_or_else(|| anyhow::anyhow!("factor size overflow"))?,
+    );
+    let dst = unsafe {
+        std::slice::from_raw_parts_mut(buffer.contents().cast::<f32>(), t.data().len() / 2)
+    };
+    for (v, b) in dst.iter_mut().zip(t.data().chunks_exact(2)) {
+        *v = convert(u16::from_le_bytes([b[0], b[1]]));
+        ensure!(v.is_finite(), "nonfinite adapter weights");
+    }
+    Ok(buffer)
 }
 pub(super) fn fold_weight<T>(
     g: &Gpu,
@@ -79,10 +89,7 @@ pub(super) fn fold_buffer(
     let (db, ub) = if half {
         (g.data(dn.data()), g.data(up.data()))
     } else {
-        (
-            g.data(crate::util::bytes(&float_data(dn)?)),
-            g.data(crate::util::bytes(&float_data(up)?)),
-        )
+        (float_factor(g, dn)?, float_factor(g, up)?)
     };
     let p = [o as u32, i as u32, r as u32, s.to_bits()];
     let rank_one = half && r == 1;
@@ -117,4 +124,38 @@ pub(super) fn fold_buffer(
         "nonfinite merged weight"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mixed_factor_upload_exact_and_finite() -> Result<()> {
+        let g = Gpu::new(crate::gpu::GpuConfig::default())?;
+        for dtype in [Dtype::F16, Dtype::BF16, Dtype::F32] {
+            let values = [-0.0f32, 0., -0.125, 0.5, 1.25];
+            let raw: Vec<u8> = match dtype {
+                Dtype::F16 => values
+                    .iter()
+                    .flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes())
+                    .collect(),
+                Dtype::BF16 => values
+                    .iter()
+                    .flat_map(|v| half::bf16::from_f32(*v).to_bits().to_le_bytes())
+                    .collect(),
+                _ => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            };
+            let b = float_factor(&g, &TensorView::new(dtype, vec![1, 5], &raw)?)?;
+            let got = unsafe { std::slice::from_raw_parts(b.contents().cast::<f32>(), 5) };
+            assert!(got
+                .iter()
+                .zip(values)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+        let bad = f32::INFINITY.to_le_bytes();
+        assert!(float_factor(&g, &TensorView::new(Dtype::F32, vec![1, 1], &bad)?).is_err());
+        let bad = 0x7fc0u16.to_le_bytes();
+        assert!(float_factor(&g, &TensorView::new(Dtype::BF16, vec![1, 1], &bad)?).is_err());
+        Ok(())
+    }
 }

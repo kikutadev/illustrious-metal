@@ -3,7 +3,8 @@
     "class_type": "IllustriousMetalCheckpoint",
     "inputs": {
       "checkpoint": "wai-v17.safetensors",
-      "resident_mib": 0
+      "resident_mib": 0,
+      "native_vae": true
     }
   },
   "3": {

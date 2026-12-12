@@ -27,8 +27,10 @@ def main():
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument("--sampler", default="dpmpp_2m")
     parser.add_argument("--scheduler", default="karras")
+    parser.add_argument("--prefetch-mib",type=int,default=0)
     parser.add_argument("--resident-mib", type=int, default=0)
     parser.add_argument("--compare-resident", action="store_true", help="Compare streaming and resident native checkpoint with identical inputs")
+    parser.add_argument("--registration-only",action="store_true")
     parser.add_argument("--native-only", action="store_true", help="Skip the additional MPS reference graph")
     parser.add_argument("--standard-lora", action="store_true", help="Compare standard LoRA Loader chain with native LoRA nodes")
     parser.add_argument("--standard-edit", action="store_true", help="Run standard image-to-image and latent mask graph after native KSampler")
@@ -62,8 +64,8 @@ def main():
         parser.error("--control-compare requires exactly two control models")
     if args.control and not args.control_image:
         parser.error("--control requires --control-image")
-    if args.resident_mib and not args.native_checkpoint:
-        parser.error("--resident-mib requires --native-checkpoint")
+    if (args.resident_mib or args.prefetch_mib) and not args.native_checkpoint:
+        parser.error("native weight budgets require --native-checkpoint")
     if args.native_only and (not args.mps or args.shared):
         parser.error("--native-only requires --mps without --shared")
     if args.compare_resident and (not args.native_checkpoint or not args.resident_mib):
@@ -81,7 +83,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="illustrious-comfy-qa-") as tmp:
         base = Path(tmp)
         adapters = [adapter, *(p.resolve() for p in args.extra_adapter)]
-        for folder, target in [("custom_nodes/illustrious_metal", ROOT / "comfyui_illustrious_metal"),("models/checkpoints/"+checkpoint.name,checkpoint),*(("models/loras/"+p.name,p) for p in adapters)]:
+        for folder, target in [("custom_nodes/illustrious_metal", ROOT),("models/checkpoints/"+checkpoint.name,checkpoint),*(("models/loras/"+p.name,p) for p in adapters)]:
             p = base / folder
             p.parent.mkdir(parents=True, exist_ok=True)
             p.symlink_to(target)
@@ -119,6 +121,10 @@ def main():
                 else:
                     raise RuntimeError("ComfyUI startup timeout")
                 assert "IllustriousMetalGenerate" in info and "IllustriousMetalLoRA" in info
+                assert "prefetch_mib" in info["IllustriousMetalCheckpoint"]["input"]["optional"]
+                if args.registration_only:
+                    print("PASS: actual ComfyUI repository root registration and native prefetch schema",flush=True)
+                    return
                 graph = json.loads((ROOT/"comfyui_illustrious_metal/workflows/generate-api.json").read_text())
                 profile = json.loads(args.profile.read_text())
                 graph["1"]["inputs"].update(checkpoint=checkpoint.name,width=args.width,height=args.height,steps=args.steps,seed=args.seed,cfg=args.cfg,positive=profile["prompt"],negative=profile["negative_prompt"])
@@ -244,6 +250,7 @@ def main():
                     if args.native_checkpoint:
                         graph["100"]={"class_type":"IllustriousMetalCheckpoint","inputs":{"checkpoint":checkpoint.name,"loras":[str(len(adapters)+2),0],"resident_mib":0 if args.compare_resident else args.resident_mib}}
                         if args.native_vae:graph["100"]["inputs"]["native_vae"]=True
+                        if args.prefetch_mib:graph["100"]["inputs"]["prefetch_mib"]=args.prefetch_mib
                         del graph["101"]
                         del graph["102"]
                         graph["106"]["inputs"]["model"]=["100",0]

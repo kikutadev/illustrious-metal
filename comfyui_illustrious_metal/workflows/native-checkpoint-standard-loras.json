@@ -11,7 +11,7 @@
       ],
       "size": [
         340,
-        120
+        200
       ],
       "flags": {},
       "order": 0,
@@ -54,6 +54,8 @@
       },
       "widgets_values": [
         "wai-v17.safetensors",
+        0,
+        true,
         0
       ]
     },

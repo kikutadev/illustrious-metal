@@ -177,13 +177,18 @@ def _batch_generate(checkpoint, positive, negative, width, height, seed, steps,
         return (torch.from_numpy(np.stack(images)) if decode_image else None,json.dumps(metrics),{"samples":torch.from_numpy(np.ascontiguousarray(np.stack(latents)))})
 
 
-def _predictor_command(checkpoint,loras,apply_clip=False,resident_mib=0):
+def _predictor_command(checkpoint,loras,apply_clip=False,resident_mib=0,prefetch_mib=0):
     binary = _binary()
     if not isinstance(resident_mib,int) or not 0<=resident_mib<=8192:
         raise ValueError("resident_mib must be an integer in 0..8192")
+    if not isinstance(prefetch_mib,int) or not 0<=prefetch_mib<=2048:
+        raise ValueError("prefetch_mib must be an integer in 0..2048")
     command=[str(binary),"unet-server",str(checkpoint)]
     if resident_mib:
         command.extend(["--resident-mib",str(resident_mib),"--kv-contexts","2","--weight-read-threads","2"])
+    if prefetch_mib:
+        command.extend(["--weight-prefetch-mib",str(prefetch_mib)])
+        if not resident_mib:command.extend(["--weight-read-threads","2"])
     for path,strength,*clip in loras or ():
         if not apply_clip and (clip[0] if clip and clip[0] is not None else strength)!=0:
             raise ValueError("Apply CLIP LoRA upstream; native strength_clip must be zero")

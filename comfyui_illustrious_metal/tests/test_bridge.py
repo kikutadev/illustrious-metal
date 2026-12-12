@@ -60,6 +60,10 @@ class BridgeTests(unittest.TestCase):
             cmd=self.client._predictor_command("model",(("adapter",.5,0),),resident_mib=6144)
             self.assertEqual(cmd[3:9],["--resident-mib","6144","--kv-contexts","2","--weight-read-threads","2"])
             self.assertEqual(cmd[-6:],["--lora","adapter","--lora-scale","0.5","--lora-clip-scale","0"])
+            self.assertEqual(self.client._predictor_command("model",None,prefetch_mib=256)[3:],["--weight-prefetch-mib","256","--weight-read-threads","2"])
+            self.assertEqual(self.client._predictor_command("model",None,resident_mib=1024,prefetch_mib=256).count("--weight-read-threads"),1)
+            for budget in [-1,2049,1.5]:
+                with self.assertRaises(ValueError):self.client._predictor_command("model",None,prefetch_mib=budget)
             for budget in [-1,8193,1.5]:
                 with self.assertRaises(ValueError):
                     self.client._predictor_command("model",None,resident_mib=budget)

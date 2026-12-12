@@ -13,7 +13,7 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 
 ## Current pass: fewer adapter copies and normal checkout qualification
 
-Expand mixed precision LoRA factors directly in shared Metal storage instead of intermediate CPU vectors. Expose the bounded optional prefetch policy on the normal checkpoint node, keeping the default unchanged. Exercise actual repository-root installs and real standard LoRA graphs across all three engines. Keep new test artwork local; Stock is read-only.
+Expand mixed precision LoRA factors directly in shared Metal storage instead of intermediate CPU vectors. Expose the bounded optional prefetch policy on the normal checkpoint node, keeping the default unchanged. Exercise actual repository-root installs and real standard LoRA graphs across all three engines. Completed: direct FP32/BF16/F16 factor preparation in shared Metal buffers, 62 Rust and 26 Python tests; optional 0–2048 MiB prefetch budget on the checkpoint node. Actual ComfyUI root-entrypoint registration and 384×512 WAI v17 USNR four-step standard/native LoRA and ordinary/masked img2img graphs all matched the previous RGB exactly. Standard LoRA example uses native VAE; editor widget defaults and API links updated. Default prefetch remains 0. Keep new test artwork local; Stock is read-only.
 
 ## Current pass: source-aware weight prefetch
 

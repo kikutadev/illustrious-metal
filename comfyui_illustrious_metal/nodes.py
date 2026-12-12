@@ -277,7 +277,8 @@ class IllustriousMetalCheckpoint:
         return {"required":{"checkpoint":(_files("checkpoints"),)},
                 "optional":{"loras":("ILLUSTRIOUS_METAL_LORAS",),
                             "resident_mib":("INT",{"default":0,"min":0,"max":8192,"step":512}),
-                            "native_vae":("BOOLEAN",{"default":False})}}
+                            "native_vae":("BOOLEAN",{"default":False}),
+                            "prefetch_mib":("INT",{"default":0,"min":0,"max":2048,"step":64})}}
     RETURN_TYPES=("MODEL","CLIP","VAE")
     FUNCTION="load"
     CATEGORY="Illustrious Metal"
@@ -287,10 +288,10 @@ class IllustriousMetalCheckpoint:
         binary = render_client._binary()
         return (_signature(binary),_signature(folder_paths.get_full_path_or_raise("checkpoints",checkpoint)))
 
-    def load(self,checkpoint,loras=None,resident_mib=0,native_vae=False):
+    def load(self,checkpoint,loras=None,resident_mib=0,native_vae=False,prefetch_mib=0):
         from .checkpoint import load_native_checkpoint
         path=folder_paths.get_full_path_or_raise("checkpoints",checkpoint)
-        return load_native_checkpoint(path,render_client._predictor_command(path,loras,apply_clip=True,resident_mib=resident_mib),folder_paths.get_folder_paths("embeddings"),loras,native_vae=native_vae)
+        return load_native_checkpoint(path,render_client._predictor_command(path,loras,apply_clip=True,resident_mib=resident_mib,prefetch_mib=prefetch_mib),folder_paths.get_folder_paths("embeddings"),loras,native_vae=native_vae)
 
 
 class IllustriousMetalModel:
