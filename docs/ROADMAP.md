@@ -2,6 +2,10 @@
 
 Goal: create beautiful high-resolution character illustrations with the fastest practical native Apple Silicon workflow. Keep the character central. Optimize quality-preserving latency first, then memory; test approximations separately. Do not trade away the ability to control image composition and details. No MLX dependency in native inference.
 
+## Current pass: composable adapter deltas and VAE qualification
+
+Replace pair-only merge plans with typed delta forms, keeping ordinary LoRA kernels and per-adapter FP16 rounding. Add bounded-memory DoRA, matrix LoHa and direct-factor LoKr with strict shape validation and real ComfyUI reference comparisons; reject unsupported variants explicitly. Qualify the pending VAE packing/streaming branch against main at 1024×1536 and batched encoding before integration. Run regression tests and a real checkpoint predictor comparison, then document measured outcomes and remaining unsupported forms.
+
 ## Current pass: generalized convolution adapter folding and high-resolution memory
 
 Implemented Tucker/LoCon mid factors through both ordinary ComfyUI and standalone loaders. The planner validates dimensions and dtypes before GPU allocation; the Metal contraction builds only rank × flattened-input factors (FP32), not a dense delta. Offline and session folding now share the ordered fold path. Mixed FP16/BF16/FP32, repeated positive/negative factors, and clone-local patches are covered by Rust/Python tests (65/27 passed).
