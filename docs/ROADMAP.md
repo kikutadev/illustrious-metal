@@ -11,6 +11,10 @@ Goal: Mac users can generate through a normal ComfyUI workflow with the native e
 - Publish original artwork only after the owner has explicitly marked that exact image Like in Stock. AI scores, technical success and absence of a rejection are not approval. Keep all other candidates local. Study highly rated references privately and translate observations into original adult-character compositions. Include no private ratings, reference identities or internal paths.
 - Continue exact-output Metal optimization and compare with stock MLX, ComfyUI/MPS and other available native Metal engines. Use identical checkpoint, initial noise, sampler/sigmas and resolution where supported; assess visual quality separately from pixel parity and benchmark speed/memory independently. Test approximations only with multi-scene review.
 
+## Current pass: direct ComfyUI checkout installation
+
+Make a normal repository clone under custom_nodes discoverable without manual symlinks. Keep the standalone Rust build and existing package entrypoint. Verify actual ComfyUI root node registration and schemas, not only Python import.
+
 ## Current pass: native VAE encode/decode sockets
 
 Apply the native VAE socket design to SDXL without loading a second Torch VAE. Use direct float32 image and unnormalized latent transfer, mean-posterior encoding, bounded sequential batches with VAE-only weight residency, and preserve the normalized standalone latent convention. Verify actual VAEDecode/VAEEncode graph contracts and native parity. Implemented direct float32 NHWC transport, unscaled mean encoder, bounded VAE-only weight residency and optional checkpoint native VAE without Torch VAE allocation. Real WAI v17 checkpoint plus mocked native child standard VAEEncode/VAEDecode CPU test and input rejection passed. Real WAI v17 two-image 768×1024 batch decode matches prior standalone PNGs and separate native float outputs exactly; 256×256 encode batch/single exact. Native cached weights 267,964,974 bytes and sampled Metal peak 2,174,337,024 bytes for the decode batch. Original private USNR comparison completed; no new approved artwork publication.
