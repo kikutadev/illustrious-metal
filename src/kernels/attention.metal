@@ -1,4 +1,4 @@
-kernel void scores(device const float* q [[buffer(0)]],device const float* k [[buffer(1)]],device float* s [[buffer(2)]],constant Att& a [[buffer(3)]],uint2 g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],uint sg [[simdgroup_index_in_threadgroup]]){
+kernel void scores(device const half* q [[buffer(0)]],device const half* k [[buffer(1)]],device float* s [[buffer(2)]],constant Att& a [[buffer(3)]],uint2 g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],uint sg [[simdgroup_index_in_threadgroup]]){
     constexpr uint T=32;
     threadgroup half aa[T*T],bb[T*T];threadgroup float tmp[T*T];
     simdgroup_matrix<float,8,8> c[2][2];
@@ -7,8 +7,8 @@ kernel void scores(device const float* q [[buffer(0)]],device const float* k [[b
     for(uint p=0;p<a.d;p+=T){
         for(uint i=tid;i<T*T;i+=128){
             uint r=g.y*T+i/T,z=p+i%T,n=g.x*T+i/T;
-            aa[i]=r<a.rows&&z<a.d?half(q[(a.base+r)*a.d+z]):half(0);
-            bb[i]=n<a.n&&z<a.d?half(k[n*a.d+z]):half(0);
+            aa[i]=r<a.rows&&z<a.d?q[(a.base+r)*a.d+z]:half(0);
+            bb[i]=n<a.n&&z<a.d?k[n*a.d+z]:half(0);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for(uint z=0;z<T;z+=8){
@@ -35,7 +35,7 @@ kernel void softmax_rows(device float* s [[buffer(0)]],constant Att& a [[buffer(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for(uint i=tid;i<a.n;i+=256)s[r*a.n+i]/=den;
 }
-kernel void weighted(device const float* s [[buffer(0)]],device const float* v [[buffer(1)]],device float* y [[buffer(2)]],constant Att& a [[buffer(3)]],uint2 g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],uint sg [[simdgroup_index_in_threadgroup]]){
+kernel void weighted(device const float* s [[buffer(0)]],device const half* v [[buffer(1)]],device float* y [[buffer(2)]],constant Att& a [[buffer(3)]],uint2 g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],uint sg [[simdgroup_index_in_threadgroup]]){
     constexpr uint T=32;
     threadgroup half aa[T*T],bb[T*T];threadgroup float tmp[T*T];
     simdgroup_matrix<float,8,8> c[2][2];
@@ -45,7 +45,7 @@ kernel void weighted(device const float* s [[buffer(0)]],device const float* v [
         for(uint i=tid;i<T*T;i+=128){
             uint r=g.y*T+i/T,z=p+i%T,n=g.x*T+i%T,k=p+i/T;
             aa[i]=r<a.rows&&z<a.n?half(s[r*a.n+z]):half(0);
-            bb[i]=k<a.n&&n<a.d?half(v[k*a.d+n]):half(0);
+            bb[i]=k<a.n&&n<a.d?v[k*a.d+n]:half(0);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for(uint z=0;z<T;z+=8){

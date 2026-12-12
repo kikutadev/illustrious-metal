@@ -282,12 +282,31 @@ impl Model<'_> {
         }
         Ok(y)
     }
+    // Dense VAE attention already casts all three operands to half in every
+    // tile. Pack each projection once instead, without changing accumulation.
+    fn vae_attention_operand(&self, z: &Tensor, k: &str) -> Result<Tensor> {
+        let x = self.conv(z, k, 1, 0, 1)?;
+        let packed = self.g.activation(x.h, x.w, x.c, Precision::F16)?;
+        self.g.run(|cmd| {
+            self.g.encode(
+                cmd,
+                "cast_half",
+                &[x.buffer(), packed.buffer()],
+                &[x.n() as u32],
+                size(x.n(), 1),
+                256,
+                false,
+            )
+        })?;
+        Ok(packed)
+    }
+
     pub(crate) fn attention(&self, x: Tensor, k: &str) -> Result<Tensor> {
         let begin = Instant::now();
         let z = self.norm(&x, &format!("{k}.norm"), 1e-6, false)?;
-        let q = self.conv(&z, &format!("{k}.q"), 1, 0, 1)?;
-        let key = self.conv(&z, &format!("{k}.k"), 1, 0, 1)?;
-        let v = self.conv(&z, &format!("{k}.v"), 1, 0, 1)?;
+        let q = self.vae_attention_operand(&z, &format!("{k}.q"))?;
+        let key = self.vae_attention_operand(&z, &format!("{k}.k"))?;
+        let v = self.vae_attention_operand(&z, &format!("{k}.v"))?;
         drop(z);
         let n = x.h * x.w;
         let d = x.c;
@@ -361,11 +380,30 @@ impl Model<'_> {
     }
 }
 
+fn read_vae_frame(input: &mut impl std::io::Read, row: &mut [f32], encode: bool) -> Result<()> {
+    // An exclusive f32 slice can be initialized through its bytes: all
+    // bit patterns are valid f32 values. The wire format is little endian.
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(row.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(row))
+    };
+    input.read_exact(bytes)?;
+    #[cfg(target_endian = "big")]
+    for v in row.iter_mut() {
+        *v = f32::from_bits(u32::from_le(v.to_bits()));
+    }
+    ensure!(
+        row.iter()
+            .all(|v| v.is_finite() && (!encode || (0. ..=1.).contains(v))),
+        "invalid VAE input values"
+    );
+    Ok(())
+}
+
 /// Direct single-frame batch transport for ordinary VAEEncode/VAEDecode.
 /// The wire layout is NHWC, with unnormalized SDXL latents and [0,1] RGB.
 pub(crate) fn io_batch(args: &[String]) -> Result<()> {
     use crate::{args::Options, Checkpoint, Session, SessionConfig};
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
     use std::path::Path;
     ensure!(
         args.len() == 7,
@@ -391,19 +429,18 @@ pub(crate) fn io_batch(args: &[String]) -> Result<()> {
     let out = Path::new(&args[6]);
     ensure!(!out.exists(), "output already exists");
     let stride = if encode { w * h * 3 } else { w / 8 * h / 8 * 4 };
-    let input = fs::File::open(&args[2])?;
+    let mut input = fs::File::open(&args[2])?;
     ensure!(
         input.metadata()?.len() == (stride * count * 4) as u64,
         "invalid VAE input size"
     );
-    let raw = crate::util::raw(&args[2])?;
-    ensure!(
-        raw.len() == stride * count
-            && raw
-                .iter()
-                .all(|v| v.is_finite() && (!encode || (0. ..=1.).contains(v))),
-        "invalid VAE input values"
-    );
+    // Preflight every frame before opening the checkpoint, but never retain
+    // the entire batch in RAM. Revalidate when consuming the input.
+    let mut row = vec![0.0f32; stride];
+    for _ in 0..count {
+        read_vae_frame(&mut input, &mut row, encode)?;
+    }
+    input.seek(SeekFrom::Start(0))?;
     let mut opts=Options::parse(&"--preset stream --direct-weight-read --vae-norm-fused --vae-residual-fused --vae-wg-up --vae-wg4 --wg-aligned".split_whitespace().map(str::to_owned).collect::<Vec<_>>())?;
     opts.apply_preset("render")?;
     let mut config = SessionConfig::parse(&opts, "render", false)?;
@@ -419,14 +456,17 @@ pub(crate) fn io_batch(args: &[String]) -> Result<()> {
     let start = Instant::now();
     let checkpoint = unsafe { Checkpoint::open(&args[0])? };
     let session = Session::new(&checkpoint, config)?;
-    for (i, row) in raw.chunks_exact(stride).enumerate() {
+    for i in 0..count {
+        read_vae_frame(&mut input, &mut row, encode)?;
         let output = objc::rc::autoreleasepool(|| -> Result<Vec<f32>> {
             let model = session.model();
             let values = if encode {
-                let rgb: Vec<f32> = row.iter().map(|v| v * 2. - 1.).collect();
-                model.encode_mean_unscaled(&rgb, h, w)?
+                for v in &mut row {
+                    *v = *v * 2. - 1.;
+                }
+                model.encode_mean_unscaled(&row, h, w)?
             } else {
-                let x = model.from_vec(row, h / 8, w / 8, 4)?;
+                let x = model.from_vec(&row, h / 8, w / 8, 4)?;
                 let image = model.decode(x)?;
                 let mut rgb = model.g.read_tensor(&image)?;
                 ensure!(rgb.iter().all(|v| v.is_finite()), "nonfinite decoded image");
@@ -490,6 +530,13 @@ mod io_tests {
             .contains("values"));
         fs::write(&src, crate::util::bytes(&vec![1.1f32; 256 * 256 * 3]))?;
         assert!(io_batch(&args("encode", "256", "256", "1"))
+            .unwrap_err()
+            .to_string()
+            .contains("values"));
+        let mut batch = vec![0f32; 2 * 8 * 8 * 4];
+        *batch.last_mut().unwrap() = f32::INFINITY;
+        fs::write(&src, crate::util::bytes(&batch))?;
+        assert!(io_batch(&args("decode", "64", "64", "2"))
             .unwrap_err()
             .to_string()
             .contains("values"));
